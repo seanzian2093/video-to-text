@@ -51,6 +51,20 @@ application. Progress, model-loading messages, and the saved-file path go to
 stderr. Use `--language auto` to let Qwen detect the language. Run
 `python scripts/transcriber.py --help` to see all options.
 
+## Run through the Rust CLI
+
+With the Python environment activated, run the same transcription through
+Rust:
+
+```bash
+cargo run -- --audio ZJ5ENlkrFys
+```
+
+The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
+them with `--python`, `--model`, or `--language` if needed. The input must
+already be a normalized WAV under `waves/`; media decoding and conversion are
+planned for a later step.
+
 ## Current status
 
 - `scripts/downloader.py` downloads audio-only WebM from supported YouTube
@@ -58,5 +72,5 @@ stderr. Use `--language auto` to let Qwen detect the language. Run
 - `scripts/extracter.sh` is a prototype and needs repair before relying on it;
   use an existing mono, 16 kHz WAV for the transcriber for now.
 - `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
-- The Rust executable and full media-to-transcript orchestration are still in
-  development.
+- The Rust CLI can invoke the Python transcriber; media decoding and
+  full media-to-transcript orchestration are still in development.

@@ -106,8 +106,8 @@ def main() -> int:
     output_path = OUTPUT_FOLDER / f"{args.audio}.json"
     output_path.write_text(f"{json_output}\n", encoding="utf-8")
     print(f"Saved transcript to {output_path}", file=sys.stderr, flush=True)
-    # sys.stdout.write(json_output)
-    # sys.stdout.write("\n")
+    sys.stdout.write(json_output)
+    sys.stdout.write("\n")
     return 0
 
 
