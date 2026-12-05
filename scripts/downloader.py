@@ -35,7 +35,7 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
 
-    output_dir = Path(__file__).resolve().parents[1] / "audio"
+    output_dir = Path(__file__).resolve().parents[1] / "audios"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     options = {
