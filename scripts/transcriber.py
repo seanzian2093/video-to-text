@@ -13,10 +13,20 @@ OUTPUT_FOLDER = PROJECT_ROOT / "texts"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Transcribe audio with Qwen3-ASR.")
-    parser.add_argument(
+    audio_group = parser.add_mutually_exclusive_group(required=True)
+    audio_group.add_argument(
         "--audio",
-        required=True,
         help="WAV filename in waves/ without its .wav extension",
+    )
+    audio_group.add_argument(
+        "--audio-path",
+        type=Path,
+        help="Path to a WAV file",
+    )
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help="Do not save JSON to texts/ (useful when called by Rust)",
     )
     parser.add_argument(
         "--model",
@@ -30,16 +40,21 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    if (
-        not args.audio
-        or Path(args.audio).name != args.audio
-        or "/" in args.audio
-        or "\\" in args.audio
-        or Path(args.audio).suffix
-    ):
-        parser.error("provide a WAV filename without its extension (for example: ZJ5ENlkrFys)")
+    if args.audio is not None:
+        if (
+            not args.audio
+            or Path(args.audio).name != args.audio
+            or "/" in args.audio
+            or "\\" in args.audio
+            or Path(args.audio).suffix
+        ):
+            parser.error("provide a WAV filename without its extension (for example: ZJ5ENlkrFys)")
+        args.audio_path = AUDIO_FOLDER / f"{args.audio}.wav"
+        args.audio_stem = args.audio
+    else:
+        args.audio_path = args.audio_path.expanduser().resolve()
+        args.audio_stem = args.audio_path.stem
 
-    args.audio_path = AUDIO_FOLDER / f"{args.audio}.wav"
     if not args.audio_path.is_file():
         parser.error(f"audio file does not exist: {args.audio_path}")
 
@@ -102,10 +117,11 @@ def main() -> int:
         "text": transcript.text,
     }
     json_output = json.dumps(output, ensure_ascii=False, indent=2)
-    OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
-    output_path = OUTPUT_FOLDER / f"{args.audio}.json"
-    output_path.write_text(f"{json_output}\n", encoding="utf-8")
-    print(f"Saved transcript to {output_path}", file=sys.stderr, flush=True)
+    if not args.no_save:
+        OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+        output_path = OUTPUT_FOLDER / f"{args.audio_stem}.json"
+        output_path.write_text(f"{json_output}\n", encoding="utf-8")
+        print(f"Saved transcript to {output_path}", file=sys.stderr, flush=True)
     sys.stdout.write(json_output)
     sys.stdout.write("\n")
     return 0

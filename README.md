@@ -2,7 +2,7 @@
 
 A local-first Rust application for extracting audio from media and transcribing
 Mandarin speech with Qwen3-ASR. The model currently runs through the Python
-`qwen-asr` package; the Rust CLI will orchestrate that Python component.
+`qwen-asr` package; the Rust CLI orchestrates that Python component.
 
 ## Prerequisites
 
@@ -33,7 +33,7 @@ python -m pip install -r requirements.txt
 
 Downloaded model weights and media files are not tracked by Git.
 
-## Transcribe an audio file
+## Transcribe an audio file directly with Python
 
 Activate `.venv`, then run:
 
@@ -53,24 +53,27 @@ stderr. Use `--language auto` to let Qwen detect the language. Run
 
 ## Run through the Rust CLI
 
-With the Python environment activated, run the same transcription through
-Rust:
+With FFmpeg installed and the Python environment activated, pass a local
+audios/video file to Rust:
 
 ```bash
-cargo run -- --audio ZJ5ENlkrFys
+cargo run -- --input "audios/ZJ5ENlkrFys.webm"
 ```
 
-The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
-them with `--python`, `--model`, or `--language` if needed. The input must
-already be a normalized WAV under `waves/`; media decoding and conversion are
-planned for a later step.
+The CLI converts the full audio stream to a temporary mono, 16 kHz WAV, invokes
+Qwen3-ASR, and writes `texts/ZJ5ENlkrFys.json` and
+`texts/ZJ5ENlkrFys.txt`. The temporary WAV is removed automatically. The CLI
+defaults to `python`, the local Qwen3-ASR model, and Chinese. Override these
+with `--python`, `--model`, or `--language`; use `--output-dir` to change the
+transcript directory. Run `cargo run -- --help` for all options.
 
 ## Current status
 
 - `scripts/downloader.py` downloads audio-only WebM from supported YouTube
   short URLs using `yt-dlp`.
-- `scripts/extracter.sh` is a prototype and needs repair before relying on it;
-  use an existing mono, 16 kHz WAV for the transcriber for now.
-- `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
-- The Rust CLI can invoke the Python transcriber; media decoding and
-  full media-to-transcript orchestration are still in development.
+- The Rust CLI uses FFmpeg to normalize local audios/video inputs.
+- `scripts/extracter.sh` remains a prototype for manual extraction.
+- `src/transcriber/` defines the shared transcription contract and Qwen
+  adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
+- The Rust CLI writes JSON and plain-text transcripts. YouTube URL ingestion,
+  timestamp alignment, and English translation are still in development.
