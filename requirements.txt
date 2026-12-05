@@ -1,2 +1,3 @@
 torch==2.15.0
-qwen-asr=0.0.6
+qwen-asr==0.0.6
+yt-dlp

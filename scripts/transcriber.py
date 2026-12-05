@@ -1,23 +1,52 @@
+import argparse
+import json
 import sys
 import threading
 import time
 from pathlib import Path
 
-import torch
-from qwen_asr import Qwen3ASRModel
-
-audio_path = Path("./waves/ZJ5ENlkrFys.wav")
-model = Qwen3ASRModel.from_pretrained(
-    "models/Qwen3-ASR-1.7B",  # Adjust if your downloaded model is elsewhere or is 1.7B
-    dtype=torch.float32,
-    device_map="cpu",
-)
-
-started_at = time.monotonic()
-stop_timer = threading.Event()
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
+AUDIO_FOLDER = PROJECT_ROOT / "waves"
+OUTPUT_FOLDER = PROJECT_ROOT / "texts"
 
 
-def show_elapsed_time() -> None:
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Transcribe audio with Qwen3-ASR.")
+    parser.add_argument(
+        "--audio",
+        required=True,
+        help="WAV filename in waves/ without its .wav extension",
+    )
+    parser.add_argument(
+        "--model",
+        default=str(DEFAULT_MODEL),
+        help="Local model directory or Hugging Face model ID",
+    )
+    parser.add_argument(
+        "--language",
+        default="Chinese",
+        help='Speech language (default: Chinese; use "auto" for detection)',
+    )
+    args = parser.parse_args()
+
+    if (
+        not args.audio
+        or Path(args.audio).name != args.audio
+        or "/" in args.audio
+        or "\\" in args.audio
+        or Path(args.audio).suffix
+    ):
+        parser.error("provide a WAV filename without its extension (for example: ZJ5ENlkrFys)")
+
+    args.audio_path = AUDIO_FOLDER / f"{args.audio}.wav"
+    if not args.audio_path.is_file():
+        parser.error(f"audio file does not exist: {args.audio_path}")
+
+    return args
+
+
+def show_elapsed_time(stop_timer: threading.Event, started_at: float) -> None:
     while not stop_timer.wait(1):
         elapsed = time.monotonic() - started_at
         print(
@@ -28,25 +57,59 @@ def show_elapsed_time() -> None:
         )
 
 
-print("Transcribing... 0s elapsed", end="\r", file=sys.stderr, flush=True)
-timer_thread = threading.Thread(target=show_elapsed_time, daemon=True)
-timer_thread.start()
-try:
-    result = model.transcribe(
-        audio=str(audio_path),
-        language="Chinese",
+def main() -> int:
+    args = parse_args()
+
+    import torch
+    from qwen_asr import Qwen3ASRModel
+
+    print(f"Loading model: {args.model}", file=sys.stderr, flush=True)
+    model = Qwen3ASRModel.from_pretrained(
+        args.model,
+        dtype=torch.float32,
+        device_map="cpu",
     )
-finally:
-    stop_timer.set()
-    timer_thread.join()
-    elapsed = time.monotonic() - started_at
-    print(f"\rTranscription call ended after {elapsed:.1f}s", file=sys.stderr)
 
-print(result[0].language)
-print(result[0].text)
+    started_at = time.monotonic()
+    stop_timer = threading.Event()
+    print("Transcribing... 0s elapsed", end="\r", file=sys.stderr, flush=True)
+    timer_thread = threading.Thread(
+        target=show_elapsed_time,
+        args=(stop_timer, started_at),
+        daemon=True,
+    )
+    timer_thread.start()
+    try:
+        results = model.transcribe(
+            audio=str(args.audio_path),
+            language=None if args.language.lower() == "auto" else args.language,
+        )
+    finally:
+        stop_timer.set()
+        timer_thread.join()
+        elapsed = time.monotonic() - started_at
+        print(f"\rTranscription call ended after {elapsed:.1f}s", file=sys.stderr)
 
-texts_dir = Path(__file__).resolve().parents[1] / "texts"
-texts_dir.mkdir(parents=True, exist_ok=True)
-transcript_path = texts_dir / f"{audio_path.stem}.txt"
-transcript_path.write_text(result[0].text + "\n", encoding="utf-8")
-print(f"Saved transcript to {transcript_path}")
+    if not results:
+        raise RuntimeError("Qwen3-ASR returned no transcription results.")
+
+    transcript = results[0]
+    output = {
+        "schema_version": 1,
+        "audio": str(args.audio_path),
+        "model": args.model,
+        "language": transcript.language,
+        "text": transcript.text,
+    }
+    json_output = json.dumps(output, ensure_ascii=False, indent=2)
+    OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+    output_path = OUTPUT_FOLDER / f"{args.audio}.json"
+    output_path.write_text(f"{json_output}\n", encoding="utf-8")
+    print(f"Saved transcript to {output_path}", file=sys.stderr, flush=True)
+    # sys.stdout.write(json_output)
+    # sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

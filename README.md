@@ -1,43 +1,62 @@
 # video-to-text
 
-A repo for extract audio from a video and then transcribe to text
+A local-first Rust application for extracting audio from media and transcribing
+Mandarin speech with Qwen3-ASR. The model currently runs through the Python
+`qwen-asr` package; the Rust CLI will orchestrate that Python component.
 
 ## Prerequisites
 
-### Update `pyenv`
+- Rust and Cargo
+- Python 3.13 selected by pyenv (see `.python-version`)
+- FFmpeg, including `ffprobe`
+- Qwen3-ASR model weights in `models/Qwen3-ASR-1.7B/`
 
-```bash
-pyenv update
-```
-
-### `ffmpeg` for video processing
+Install FFmpeg on macOS:
 
 ```bash
 brew install ffmpeg
 ```
 
-### `lzma` compression
+## Python environment
+
+From the repository root, install the pyenv-selected Python version if needed,
+then create and activate a virtual environment and install the project
+dependencies:
 
 ```bash
-brew install xz
+pyenv install 3.13
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-### Rebuild Python with `xz` installed
+Downloaded model weights and media files are not tracked by Git.
 
-Check your target Python exact version
+## Transcribe an audio file
+
+Activate `.venv`, then run:
 
 ```bash
-pyenv versions
+python scripts/transcriber.py \
+  --audio "ZJ5ENlkrFys" \
+  --model "models/Qwen3-ASR-1.7B" \
+  --language Chinese
 ```
 
-Rebuild
+The `--audio` value is the WAV filename without its extension; the script reads
+`waves/ZJ5ENlkrFys.wav` and saves the JSON result to
+`texts/ZJ5ENlkrFys.json`. It also writes the JSON to stdout for the Rust
+application. Progress, model-loading messages, and the saved-file path go to
+stderr. Use `--language auto` to let Qwen detect the language. Run
+`python scripts/transcriber.py --help` to see all options.
 
-```bash
-pyenv install --force 3.13.16
-```
+## Current status
 
-### Python Packages
-
-- `yt-dlp` for downloading yt video
-- `huggingfac_hub` for downloading speech regconition model from hugging face
-- `torch` and `qwen_asr` for **qwen-asr** model reference
+- `scripts/downloader.py` downloads audio-only WebM from supported YouTube
+  short URLs using `yt-dlp`.
+- `scripts/extracter.sh` is a prototype and needs repair before relying on it;
+  use an existing mono, 16 kHz WAV for the transcriber for now.
+- `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
+- The Rust executable and full media-to-transcript orchestration are still in
+  development.
