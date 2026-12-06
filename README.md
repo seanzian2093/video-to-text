@@ -9,6 +9,7 @@ Mandarin speech with Qwen3-ASR. The model currently runs through the Python
 - Rust and Cargo
 - Python 3.13 selected by pyenv (see `.python-version`)
 - FFmpeg, including `ffprobe`
+- An Apple Silicon Mac with PyTorch MPS support (required for transcription)
 - Qwen3-ASR model weights in `models/Qwen3-ASR-1.7B/`
 
 Install FFmpeg on macOS:
@@ -50,6 +51,34 @@ The `--audio` value is the WAV filename without its extension; the script reads
 application. Progress, model-loading messages, and the saved-file path go to
 stderr. Use `--language auto` to let Qwen detect the language. Run
 `python scripts/transcriber.py --help` to see all options.
+The transcriber runs Qwen3-ASR on Apple MPS using `float16`, batch size 1, and
+up to 4096 generated tokens per audio chunk. Schema-version-2 JSON includes a
+`performance` object with model-load and inference times, audio duration and
+real-time factor, runtime device/dtype and versions, and inference settings.
+Rust-generated JSON also includes FFmpeg preparation and total pipeline times.
+
+To test Qwen inference on Apple MPS with a short WAV, run:
+
+```bash
+python scripts/test_mps.py
+```
+
+By default this uses `waves/ZJ5ENlkrFys_120s.wav` and the local 1.7B model.
+Override them with `--audio` and `--model`. It runs with `float16` and batch
+size 1, then reports load time, transcription time, real-time factor, device,
+and transcript.
+
+To compare the local Qwen3-ASR 1.7B and 0.6B models on the same WAV using
+MPS/float16:
+
+```bash
+python scripts/benchmark_qwen_devices.py
+```
+
+This loads and runs one model at a time, reports load and inference times
+separately, and compares transcript text. It uses batch size 1 and 4096 max
+output tokens for both models. Defaults are under `models/`; use
+`--model-1.7b` or `--model-0.6b` if your local model directories differ.
 
 ## Run through the Rust CLI
 
@@ -60,12 +89,12 @@ audios/video file to Rust:
 cargo run -- --input "audios/ZJ5ENlkrFys.webm"
 ```
 
-The CLI converts the full audio stream to a temporary mono, 16 kHz WAV, invokes
-Qwen3-ASR, and writes `texts/ZJ5ENlkrFys.json` and
-`texts/ZJ5ENlkrFys.txt`. The temporary WAV is removed automatically. The CLI
-defaults to `python`, the local Qwen3-ASR model, and Chinese. Override these
-with `--python`, `--model`, or `--language`; use `--output-dir` to change the
-transcript directory. Run `cargo run -- --help` for all options.
+The CLI converts the full audio stream to a mono, 16 kHz WAV saved under
+`waves/`, invokes Qwen3-ASR, and writes `texts/ZJ5ENlkrFys.json` and
+`texts/ZJ5ENlkrFys.txt`. The WAV is retained so you can inspect or reuse it.
+The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
+these with `--python`, `--model`, or `--language`; use `--output-dir` to change
+the transcript directory. Run `cargo run -- --help` for all options.
 
 ## Current status
 

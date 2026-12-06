@@ -50,7 +50,7 @@ fn forward_stderr<R: Read + Send + 'static>(mut source: R) -> JoinHandle<io::Res
 fn parse_transcription(stdout: &str) -> Result<Transcription> {
     let transcription: Transcription =
         serde_json::from_str(stdout).context("Qwen transcriber returned invalid JSON")?;
-    if transcription.schema_version != 1 {
+    if transcription.schema_version != 2 {
         bail!(
             "unsupported transcript schema version: {}",
             transcription.schema_version
@@ -115,26 +115,64 @@ mod tests {
     #[test]
     fn parses_transcriber_json() {
         let json = r#"{
-            "schema_version": 1,
+            "schema_version": 2,
             "audio": "/project/waves/sample.wav",
             "model": "/project/models/Qwen3-ASR-1.7B",
             "language": "Chinese",
-            "text": "测试文本"
+            "text": "测试文本",
+            "performance": {
+                "model_load_seconds": 10.0,
+                "transcription_seconds": 20.0,
+                "python_total_seconds": 31.0,
+                "audio_duration_seconds": 60.0,
+                "real_time_factor": 0.3333,
+                "backend": "transformers",
+                "device": "cpu",
+                "dtype": "torch.float32",
+                "torch_version": "2.15.0",
+                "qwen_asr_version": "0.0.6",
+                "python_version": "3.13.16",
+                "machine": "arm64",
+                "torch_num_threads": 2,
+                "mps_available": true,
+                "max_new_tokens": 4096,
+                "max_inference_batch_size": 32
+            }
         }"#;
 
         let result = parse_transcription(json).unwrap();
-        assert_eq!(result.schema_version, 1);
+        assert_eq!(result.schema_version, 2);
         assert_eq!(result.text, "测试文本");
+        assert_eq!(result.performance.device, "cpu");
+        assert_eq!(result.performance.transcription_seconds, 20.0);
     }
 
     #[test]
     fn rejects_unsupported_schema_version() {
         let json = r#"{
-            "schema_version": 2,
+            "schema_version": 1,
             "audio": "/project/waves/sample.wav",
             "model": "/project/models/Qwen3-ASR-1.7B",
             "language": "Chinese",
-            "text": "测试文本"
+            "text": "测试文本",
+            "performance": {
+                "model_load_seconds": 10.0,
+                "transcription_seconds": 20.0,
+                "python_total_seconds": 31.0,
+                "audio_duration_seconds": 60.0,
+                "real_time_factor": 0.3333,
+                "backend": "transformers",
+                "device": "cpu",
+                "dtype": "torch.float32",
+                "torch_version": "2.15.0",
+                "qwen_asr_version": "0.0.6",
+                "python_version": "3.13.16",
+                "machine": "arm64",
+                "torch_num_threads": 2,
+                "mps_available": true,
+                "max_new_tokens": 4096,
+                "max_inference_batch_size": 32
+            }
         }"#;
 
         assert!(parse_transcription(json).is_err());

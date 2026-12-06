@@ -2,13 +2,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use tempfile::{Builder, NamedTempFile};
+use tempfile::Builder;
 
-const DEFAULT_MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/Qwen3-ASR-1.7B");
+// const DEFAULT_MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/Qwen3-ASR-1.7B");
+const DEFAULT_MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/Qwen3-ASR-0.6B");
 const DEFAULT_OUTPUT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/texts");
+const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod transcriber;
 
@@ -42,11 +45,29 @@ struct Args {
     ffmpeg: PathBuf,
 }
 
-fn normalize_audio(ffmpeg: &Path, input: &Path) -> Result<NamedTempFile> {
+fn normalize_audio(ffmpeg: &Path, input: &Path) -> Result<PathBuf> {
+    let waves_dir = Path::new(WAVES_DIR);
+    fs::create_dir_all(waves_dir)
+        .with_context(|| format!("failed to create WAV output directory {waves_dir:?}"))?;
+    let waves_dir = waves_dir
+        .canonicalize()
+        .with_context(|| format!("failed to resolve WAV output directory {waves_dir:?}"))?;
+
+    let stem = input
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .context("input filename must be valid UTF-8")?;
+    let mut output_stem = stem.to_owned();
+    let mut output_path = waves_dir.join(format!("{output_stem}.wav"));
+    while output_path == input {
+        output_stem.push_str(".normalized");
+        output_path = waves_dir.join(format!("{output_stem}.wav"));
+    }
+
     let normalized_audio = Builder::new()
         .prefix("video-to-text-")
         .suffix(".wav")
-        .tempfile()
+        .tempfile_in(&waves_dir)
         .context("failed to create a temporary WAV file")?;
 
     let output = Command::new(ffmpeg)
@@ -82,7 +103,11 @@ fn normalize_audio(ffmpeg: &Path, input: &Path) -> Result<NamedTempFile> {
         bail!("FFmpeg produced an empty WAV file");
     }
 
-    Ok(normalized_audio)
+    normalized_audio
+        .persist(&output_path)
+        .with_context(|| format!("failed to save normalized audio to {output_path:?}"))?;
+
+    Ok(output_path)
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
@@ -125,9 +150,16 @@ fn run(args: Args) -> Result<()> {
         .context("input filename must be valid UTF-8")?;
 
     eprintln!("Extracting audio from {}", input.display());
+    let pipeline_started_at = Instant::now();
+    let audio_preparation_started_at = Instant::now();
     let normalized_audio = normalize_audio(&args.ffmpeg, &input)?;
+    let audio_preparation_seconds = audio_preparation_started_at.elapsed().as_secs_f64();
+    eprintln!("Normalized audio saved to {}", normalized_audio.display());
     let transcriber = QwenTranscriber::new(args.python, args.model, args.language);
-    let mut transcription = transcriber.transcribe(normalized_audio.path())?;
+    let mut transcription = transcriber.transcribe(&normalized_audio)?;
+    transcription.performance.audio_preparation_seconds = Some(audio_preparation_seconds);
+    transcription.performance.total_pipeline_seconds =
+        Some(pipeline_started_at.elapsed().as_secs_f64());
     transcription.audio = input.display().to_string();
 
     let json_output = serde_json::to_string_pretty(&transcription)?;

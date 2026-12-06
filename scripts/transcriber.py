@@ -1,14 +1,20 @@
 import argparse
+import importlib.metadata
 import json
+import platform
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
+# DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
+DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-0.6B"
 AUDIO_FOLDER = PROJECT_ROOT / "waves"
 OUTPUT_FOLDER = PROJECT_ROOT / "texts"
+MAX_NEW_TOKENS = 4096
+MAX_INFERENCE_BATCH_SIZE = 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -72,19 +78,38 @@ def show_elapsed_time(stop_timer: threading.Event, started_at: float) -> None:
         )
 
 
+def get_audio_duration(audio_path: Path) -> float:
+    with wave.open(str(audio_path), "rb") as audio_file:
+        return audio_file.getnframes() / audio_file.getframerate()
+
+
 def main() -> int:
+    python_started_at = time.monotonic()
     args = parse_args()
 
     import torch
     from qwen_asr import Qwen3ASRModel
 
-    print(f"Loading model: {args.model}", file=sys.stderr, flush=True)
+    if not torch.backends.mps.is_available():
+        raise RuntimeError(
+            "Apple MPS is unavailable; this transcriber requires an "
+            "MPS-enabled PyTorch environment."
+        )
+
+    audio_duration_seconds = get_audio_duration(args.audio_path)
+    print(f"Loading model on MPS with float16: {args.model}", file=sys.stderr, flush=True)
+    model_load_started_at = time.monotonic()
     model = Qwen3ASRModel.from_pretrained(
         args.model,
-        dtype=torch.float32,
-        device_map="cpu",
+        dtype=torch.float16,
+        device_map="mps",
+        max_new_tokens=MAX_NEW_TOKENS,
+        max_inference_batch_size=MAX_INFERENCE_BATCH_SIZE,
     )
+    torch.mps.synchronize()
+    model_load_seconds = time.monotonic() - model_load_started_at
 
+    torch.mps.synchronize()
     started_at = time.monotonic()
     stop_timer = threading.Event()
     print("Transcribing... 0s elapsed", end="\r", file=sys.stderr, flush=True)
@@ -99,22 +124,48 @@ def main() -> int:
             audio=str(args.audio_path),
             language=None if args.language.lower() == "auto" else args.language,
         )
+        torch.mps.synchronize()
     finally:
         stop_timer.set()
         timer_thread.join()
-        elapsed = time.monotonic() - started_at
-        print(f"\rTranscription call ended after {elapsed:.1f}s", file=sys.stderr)
+        transcription_seconds = time.monotonic() - started_at
+        print(
+            f"\rTranscription call ended after {transcription_seconds:.1f}s",
+            file=sys.stderr,
+        )
 
     if not results:
         raise RuntimeError("Qwen3-ASR returned no transcription results.")
 
     transcript = results[0]
     output = {
-        "schema_version": 1,
+        "schema_version": 2,
         "audio": str(args.audio_path),
         "model": args.model,
         "language": transcript.language,
         "text": transcript.text,
+        "performance": {
+            "model_load_seconds": round(model_load_seconds, 3),
+            "transcription_seconds": round(transcription_seconds, 3),
+            "python_total_seconds": round(time.monotonic() - python_started_at, 3),
+            "audio_duration_seconds": round(audio_duration_seconds, 3),
+            "real_time_factor": (
+                round(transcription_seconds / audio_duration_seconds, 4)
+                if audio_duration_seconds > 0
+                else None
+            ),
+            "backend": str(model.backend),
+            "device": str(model.device),
+            "dtype": str(model.dtype),
+            "torch_version": str(torch.__version__),
+            "qwen_asr_version": importlib.metadata.version("qwen-asr"),
+            "python_version": platform.python_version(),
+            "machine": platform.machine(),
+            "torch_num_threads": torch.get_num_threads(),
+            "mps_available": torch.backends.mps.is_available(),
+            "max_new_tokens": MAX_NEW_TOKENS,
+            "max_inference_batch_size": MAX_INFERENCE_BATCH_SIZE,
+        },
     }
     json_output = json.dumps(output, ensure_ascii=False, indent=2)
     if not args.no_save:
