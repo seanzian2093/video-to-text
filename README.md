@@ -89,9 +89,18 @@ audios/video file to Rust:
 cargo run -- --input "audios/ZJ5ENlkrFys.webm"
 ```
 
+You can also pass an authorized YouTube URL directly:
+
+```bash
+cargo run -- --input "https://youtu.be/ZJ5ENlkrFys"
+```
+
 The CLI converts the full audio stream to a mono, 16 kHz WAV saved under
 `waves/`, invokes Qwen3-ASR, and writes `texts/ZJ5ENlkrFys.json` and
 `texts/ZJ5ENlkrFys.txt`. The WAV is retained so you can inspect or reuse it.
+YouTube URLs are downloaded as audio-only WebM files under `audios/` before
+the shared FFmpeg and transcription pipeline runs. Only download content you
+are authorized to access.
 The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
 these with `--python`, `--model`, or `--language`; use `--output-dir` to change
 the transcript directory. Run `cargo run -- --help` for all options.
@@ -99,10 +108,11 @@ the transcript directory. Run `cargo run -- --help` for all options.
 ## Current status
 
 - `scripts/downloader.py` downloads audio-only WebM from supported YouTube
-  short URLs using `yt-dlp`.
+  URLs using `yt-dlp`.
 - The Rust CLI uses FFmpeg to normalize local audios/video inputs.
 - `scripts/extracter.sh` remains a prototype for manual extraction.
 - `src/transcriber/` defines the shared transcription contract and Qwen
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
-- The Rust CLI writes JSON and plain-text transcripts. YouTube URL ingestion,
-  timestamp alignment, and English translation are still in development.
+- The Rust CLI accepts local media and supported YouTube URLs and writes JSON
+  and plain-text transcripts. Timestamp alignment and English translation are
+  optional future work.

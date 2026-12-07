@@ -9,8 +9,8 @@ import wave
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-# DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
-DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-0.6B"
+DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
+# DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-0.6B"
 AUDIO_FOLDER = PROJECT_ROOT / "waves"
 OUTPUT_FOLDER = PROJECT_ROOT / "texts"
 MAX_NEW_TOKENS = 4096
