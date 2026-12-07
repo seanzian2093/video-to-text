@@ -76,15 +76,15 @@ struct SynthesizeArgs {
     transcript: PathBuf,
 
     /// Quantitative domain used to build analogies
-    #[arg(long)]
+    #[arg(long, default_value = "Actuarial Science")]
     domain: String,
 
     /// Source discipline; inferred from the transcript when omitted
-    #[arg(long)]
+    #[arg(long, default_value = "Psychology")]
     source_field: Option<String>,
 
     /// Ollama model name
-    #[arg(long)]
+    #[arg(long , default_value = "gemma4:31b")]
     model: String,
 
     /// Synthesis instructions in Markdown
@@ -120,6 +120,16 @@ struct OllamaChatRequest {
 #[derive(Debug, Serialize)]
 struct OllamaChatMessage {
     role: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatResponse {
+    message: OllamaChatResponseMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatResponseMessage {
     content: String,
 }
 
@@ -346,7 +356,8 @@ fn normalize_audio(ffmpeg: &Path, input: &Path) -> Result<PathBuf> {
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .context("output path does not have a parent directory")?;
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create output directory {parent:?}"))?;
 
@@ -486,9 +497,29 @@ fn send_synthesis_request(inputs: &ValidatedSynthesisInputs) -> Result<String> {
         .error_for_status()
         .context("Ollama returned an unsuccessful HTTP status")?;
 
-    response
+    let response_body = response
         .text()
-        .context("failed to read Ollama response body")
+        .context("failed to read Ollama response body")?;
+    parse_ollama_chat_response(&response_body)
+}
+
+fn parse_ollama_chat_response(response_body: &str) -> Result<String> {
+    let response: OllamaChatResponse = serde_json::from_str(response_body)
+        .context("Ollama returned invalid chat response JSON")?;
+    if response.message.content.trim().is_empty() {
+        bail!("Ollama returned empty generated content");
+    }
+    Ok(response.message.content)
+}
+
+fn run_synthesis(inputs: &ValidatedSynthesisInputs) -> Result<PathBuf> {
+    let content = send_synthesis_request(inputs)?;
+    let mut markdown = content.into_bytes();
+    if !markdown.ends_with(b"\n") {
+        markdown.push(b'\n');
+    }
+    write_atomic(&inputs.output, &markdown)?;
+    Ok(inputs.output.clone())
 }
 
 fn run_transcription(args: TranscriptionArgs, input: PathBuf) -> Result<()> {
@@ -545,11 +576,8 @@ fn run(args: Args) -> Result<()> {
                 inputs.model,
                 inputs.output.display(),
             );
-            let response = send_synthesis_request(&inputs)?;
-            eprintln!(
-                "Received Ollama response. Article extraction and file saving are not implemented yet."
-            );
-            println!("{response}");
+            let output_path = run_synthesis(&inputs)?;
+            eprintln!("Saved synthesized article to {}", output_path.display());
             Ok(())
         }
         None => {
@@ -574,8 +602,9 @@ mod tests {
     use super::{
         DEFAULT_ARTICLES_DIR, Path, SynthesizeArgs, ValidatedSynthesisInputs,
         build_ollama_chat_request, default_synthesis_output, normalize_youtube_url,
-        ollama_chat_endpoint, parse_download_result, read_nonempty_text, send_synthesis_request,
-        validate_synthesis_inputs, write_atomic, youtube_download_command,
+        ollama_chat_endpoint, parse_download_result, parse_ollama_chat_response,
+        read_nonempty_text, run_synthesis, send_synthesis_request, validate_synthesis_inputs,
+        write_atomic, youtube_download_command,
     };
 
     fn synthesis_inputs(ollama_url: String) -> ValidatedSynthesisInputs {
@@ -588,6 +617,51 @@ mod tests {
             output: Path::new("articles/source.md").to_path_buf(),
             ollama_url,
         }
+    }
+
+    fn mock_ollama_server(
+        status: &'static str,
+        response: &'static str,
+    ) -> (String, std::thread::JoinHandle<(String, serde_json::Value)>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+
+            let mut content_length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+            (
+                request_line,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        });
+        (format!("http://{address}"), server)
     }
 
     #[test]
@@ -638,48 +712,11 @@ mod tests {
 
     #[test]
     fn sends_chat_request_to_ollama_endpoint() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        use std::thread;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-
-            let mut content_length = 0;
-            loop {
-                let mut header = String::new();
-                reader.read_line(&mut header).unwrap();
-                if header == "\r\n" || header.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    content_length = value.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; content_length];
-            reader.read_exact(&mut body).unwrap();
-            let response = r#"{"message":{"role":"assistant","content":"ok"}}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response.len(),
-                response
-            )
-            .unwrap();
-            (
-                request_line,
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            )
-        });
-
-        let inputs = synthesis_inputs(format!("http://{address}"));
+        let (ollama_url, server) = mock_ollama_server(
+            "200 OK",
+            r#"{"message":{"role":"assistant","content":"ok"}}"#,
+        );
+        let inputs = synthesis_inputs(ollama_url);
         let response = send_synthesis_request(&inputs).unwrap();
         let (request_line, request_body) = server.join().unwrap();
 
@@ -687,10 +724,60 @@ mod tests {
         assert_eq!(request_body["model"], "qwen3:8b");
         assert_eq!(request_body["messages"][0]["content"], inputs.prompt);
         assert_eq!(request_body["stream"], false);
-        assert_eq!(
-            response,
-            r#"{"message":{"role":"assistant","content":"ok"}}"#
+        assert_eq!(response, "ok");
+    }
+
+    #[test]
+    fn saves_generated_markdown_atomically_after_successful_response() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("articles/source.md");
+        let (ollama_url, server) = mock_ollama_server(
+            "200 OK",
+            r##"{"message":{"role":"assistant","content":"# Synthesis\n\nGenerated article."}}"##,
         );
+        let mut inputs = synthesis_inputs(ollama_url);
+        inputs.output = output.clone();
+
+        let saved_path = run_synthesis(&inputs).unwrap();
+        let _ = server.join().unwrap();
+
+        assert_eq!(saved_path, output);
+        assert_eq!(
+            fs::read_to_string(saved_path).unwrap(),
+            "# Synthesis\n\nGenerated article.\n"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_chat_response_content() {
+        assert!(parse_ollama_chat_response("not json").is_err());
+        assert!(parse_ollama_chat_response(r#"{"message":{"content":" \n\t"}}"#).is_err());
+        assert!(parse_ollama_chat_response(r#"{"done":true}"#).is_err());
+    }
+
+    #[test]
+    fn does_not_save_output_for_invalid_content_or_http_errors() {
+        let failures = [
+            ("200 OK", "not json", "invalid"),
+            ("200 OK", r#"{"message":{"content":" "}}"#, "empty"),
+            (
+                "500 Internal Server Error",
+                r#"{"error":"model unavailable"}"#,
+                "http error",
+            ),
+        ];
+
+        for (status, response, case) in failures {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("articles/source.md");
+            let (ollama_url, server) = mock_ollama_server(status, response);
+            let mut inputs = synthesis_inputs(ollama_url);
+            inputs.output = output.clone();
+
+            assert!(run_synthesis(&inputs).is_err(), "{case}");
+            let _ = server.join().unwrap();
+            assert!(!output.exists(), "{case}");
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 # video-to-text
 
 A local-first Rust application for extracting audio from media and transcribing
-Mandarin speech with Qwen3-ASR. The model currently runs through the Python
-`qwen-asr` package; the Rust CLI orchestrates that Python component.
+Mandarin speech with Qwen3-ASR, and synthesizing bilingual articles from
+transcripts with a locally served Ollama model. Qwen3-ASR runs through the
+Python `qwen-asr` package; the Rust CLI orchestrates that Python component.
 
 ## Prerequisites
 
@@ -11,6 +12,8 @@ Mandarin speech with Qwen3-ASR. The model currently runs through the Python
 - FFmpeg, including `ffprobe`
 - An Apple Silicon Mac with PyTorch MPS support (required for transcription)
 - Qwen3-ASR model weights in `models/Qwen3-ASR-1.7B/`
+- Ollama (required only for local-LLM synthesis; see [Synthesize a transcript
+  locally](#synthesize-a-transcript-locally))
 
 Install FFmpeg on macOS:
 
@@ -105,6 +108,50 @@ The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
 these with `--python`, `--model`, or `--language`; use `--output-dir` to change
 the transcript directory. Run `cargo run -- --help` for all options.
 
+## Synthesize a transcript locally
+
+Install Ollama and make sure its local service is running. If it is not already
+running through the Ollama app, start it in a terminal:
+
+```bash
+ollama serve
+```
+
+Pull the default synthesis model, or choose another chat-capable Ollama model
+and pull its tag:
+
+```bash
+ollama pull gemma4:31b
+# To choose a different model:
+ollama pull <model>
+ollama list
+```
+
+Run synthesis from the repository root with a transcript file:
+
+```bash
+cargo run -- synthesize \
+  --transcript texts/ZJ5ENlkrFys.txt \
+  --domain "Actuarial Science" \
+  --source-field "Psychology" \
+  --model gemma4:31b
+```
+
+The CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
+`articles/<transcript-stem>.md` output path, the `Actuarial Science` Target
+Domain, the `Psychology` Source Field, the `gemma4:31b` model, and the local
+Ollama endpoint `http://127.0.0.1:11434`. For example, the command above saves
+the article to `articles/ZJ5ENlkrFys.md`. Override these values with
+`--prompt`, `--output`, `--domain`, `--source-field`, `--model`, or
+`--ollama-url`. Synthesis does not require the Python ASR environment or
+FFmpeg.
+
+By default, the transcript and prompt are sent to the Ollama service on the
+same machine; no cloud LLM API is used. If you override `--ollama-url`, the
+request is sent to that endpoint instead. The `prompts/` and `articles/`
+directories are ignored by Git, keeping prompt files and generated articles
+local unless you explicitly change that configuration.
+
 ## Current status
 
 - `scripts/downloader.py` downloads audio-only WebM from supported YouTube
@@ -114,5 +161,5 @@ the transcript directory. Run `cargo run -- --help` for all options.
 - `src/transcriber/` defines the shared transcription contract and Qwen
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
 - The Rust CLI accepts local media and supported YouTube URLs and writes JSON
-  and plain-text transcripts. Timestamp alignment and English translation are
-  optional future work.
+  and plain-text transcripts; it can also synthesize bilingual Markdown
+  articles from transcripts using a local Ollama model.
