@@ -16,6 +16,9 @@ const DEFAULT_OUTPUT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/texts");
 const DEFAULT_SYNTHESIS_PROMPT: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/prompts/synthesis_prompt.md");
 const DEFAULT_ARTICLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/articles");
+const DEFAULT_SYNTHESIS_DOMAIN: &str = "Actuarial Science";
+const DEFAULT_SOURCE_FIELD: &str = "Psychology";
+const DEFAULT_SYNTHESIS_MODEL: &str = "gemma4:31b";
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod transcriber;
@@ -23,7 +26,7 @@ mod transcriber;
 use transcriber::{Transcriber, qwen::QwenTranscriber};
 
 #[derive(Debug, Parser)]
-#[command(about = "Extract audio and transcribe it with Qwen3-ASR")]
+#[command(about = "Transcribe media with Qwen3-ASR or synthesize transcripts with local Ollama")]
 struct Args {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -65,8 +68,65 @@ struct TranscriptionArgs {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Download or load media, transcribe it, then synthesize an article
+    Pipeline(PipelineArgs),
     /// Synthesize a transcript with a local Ollama model
     Synthesize(SynthesizeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct PipelineArgs {
+    /// Local audio/video file or supported YouTube URL
+    #[arg(long)]
+    input: PathBuf,
+
+    /// Directory for the JSON and text transcript files
+    #[arg(long, default_value = DEFAULT_OUTPUT_DIR)]
+    output_dir: PathBuf,
+
+    /// Local Qwen3-ASR model directory or Hugging Face model ID
+    #[arg(long, default_value = DEFAULT_MODEL_PATH)]
+    asr_model: String,
+
+    /// Speech language, or "auto" for detection
+    #[arg(long, default_value = "Chinese")]
+    language: String,
+
+    /// Python interpreter with torch and qwen-asr installed
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
+
+    /// FFmpeg executable
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: PathBuf,
+
+    /// YouTube downloader script
+    #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/downloader.py"))]
+    downloader: PathBuf,
+
+    /// Quantitative domain used to build analogies
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_DOMAIN)]
+    domain: String,
+
+    /// Source discipline used by the synthesis prompt
+    #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
+    source_field: Option<String>,
+
+    /// Ollama model name
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_MODEL)]
+    synthesis_model: String,
+
+    /// Synthesis instructions in Markdown
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
+    prompt: PathBuf,
+
+    /// Markdown output path; defaults to articles/<transcript-stem>.md
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Ollama server base URL
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -76,15 +136,15 @@ struct SynthesizeArgs {
     transcript: PathBuf,
 
     /// Quantitative domain used to build analogies
-    #[arg(long, default_value = "Actuarial Science")]
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_DOMAIN)]
     domain: String,
 
     /// Source discipline; inferred from the transcript when omitted
-    #[arg(long, default_value = "Psychology")]
+    #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
     /// Ollama model name
-    #[arg(long , default_value = "gemma4:31b")]
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_MODEL)]
     model: String,
 
     /// Synthesis instructions in Markdown
@@ -522,7 +582,11 @@ fn run_synthesis(inputs: &ValidatedSynthesisInputs) -> Result<PathBuf> {
     Ok(inputs.output.clone())
 }
 
-fn run_transcription(args: TranscriptionArgs, input: PathBuf) -> Result<()> {
+fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
+    let input = args
+        .input
+        .take()
+        .context("--input is required when transcribing")?;
     let (input, source_url) = resolve_input(&args, &input)?;
     let stem = input
         .file_stem()
@@ -558,6 +622,45 @@ fn run_transcription(args: TranscriptionArgs, input: PathBuf) -> Result<()> {
         text_path.display()
     );
     println!("{json_output}");
+    Ok(text_path)
+}
+
+fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
+    let inputs = validate_synthesis_inputs(args)?;
+    eprintln!(
+        "Sending synthesis request to Ollama (domain: {}; source field: {}; model: {}; output: {}).",
+        inputs.domain,
+        inputs.source_field.as_deref().unwrap_or("infer"),
+        inputs.model,
+        inputs.output.display(),
+    );
+    let output_path = run_synthesis(&inputs)?;
+    eprintln!("Saved synthesized article to {}", output_path.display());
+    Ok(output_path)
+}
+
+fn run_pipeline(args: PipelineArgs) -> Result<()> {
+    let transcription_args = TranscriptionArgs {
+        input: Some(args.input),
+        output_dir: args.output_dir,
+        model: args.asr_model,
+        language: args.language,
+        python: args.python,
+        ffmpeg: args.ffmpeg,
+        downloader: args.downloader,
+    };
+    let transcript_path = run_transcription(transcription_args)?;
+
+    let synthesis_args = SynthesizeArgs {
+        transcript: transcript_path,
+        domain: args.domain,
+        source_field: args.source_field,
+        model: args.synthesis_model,
+        prompt: args.prompt,
+        output: args.output,
+        ollama_url: args.ollama_url,
+    };
+    run_synthesis_command(synthesis_args)?;
     Ok(())
 }
 
@@ -567,27 +670,12 @@ fn run(args: Args) -> Result<()> {
         transcription,
     } = args;
     match command {
+        Some(Commands::Pipeline(pipeline_args)) => run_pipeline(pipeline_args),
         Some(Commands::Synthesize(synthesis_args)) => {
-            let inputs = validate_synthesis_inputs(synthesis_args)?;
-            eprintln!(
-                "Sending synthesis request to Ollama (domain: {}; source field: {}; model: {}). Article output path is configured as {} but is not written in this step.",
-                inputs.domain,
-                inputs.source_field.as_deref().unwrap_or("infer"),
-                inputs.model,
-                inputs.output.display(),
-            );
-            let output_path = run_synthesis(&inputs)?;
-            eprintln!("Saved synthesized article to {}", output_path.display());
+            run_synthesis_command(synthesis_args)?;
             Ok(())
         }
-        None => {
-            let mut transcription = transcription;
-            let input = transcription
-                .input
-                .take()
-                .context("--input is required when transcribing")?;
-            run_transcription(transcription, input)
-        }
+        None => run_transcription(transcription).map(|_| ()),
     }
 }
 
@@ -807,6 +895,32 @@ mod tests {
             transcription.transcription.input.as_deref(),
             Some(std::path::Path::new("video.mp4"))
         );
+    }
+
+    #[test]
+    fn pipeline_cli_accepts_input_and_separate_asr_and_synthesis_models() {
+        use clap::Parser;
+
+        let args = super::Args::try_parse_from([
+            "video-to-text",
+            "pipeline",
+            "--input",
+            "https://youtu.be/jHHpEEm4w1M",
+            "--asr-model",
+            "local-asr",
+            "--synthesis-model",
+            "gemma4:31b",
+        ])
+        .unwrap();
+
+        let Some(super::Commands::Pipeline(pipeline)) = args.command else {
+            panic!("expected pipeline subcommand");
+        };
+        assert_eq!(pipeline.input, Path::new("https://youtu.be/jHHpEEm4w1M"));
+        assert_eq!(pipeline.asr_model, "local-asr");
+        assert_eq!(pipeline.synthesis_model, "gemma4:31b");
+        assert_eq!(pipeline.domain, "Actuarial Science");
+        assert_eq!(pipeline.source_field.as_deref(), Some("Psychology"));
     }
 
     #[test]

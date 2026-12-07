@@ -127,7 +127,21 @@ ollama pull <model>
 ollama list
 ```
 
-Run synthesis from the repository root with a transcript file:
+To download, transcribe, and synthesize a YouTube video in one command, run
+this from the repository root:
+
+```bash
+cargo run -- pipeline --input "https://youtu.be/ZJ5ENlkrFys"
+```
+
+The pipeline downloads the audio, writes the transcript files under `texts/`,
+then sends the generated `.txt` transcript to Ollama and saves the article
+under `articles/`. It uses the Qwen3-ASR defaults for transcription and the
+synthesis defaults described below. Override the ASR model with
+`--asr-model`; override the Ollama model with `--synthesis-model`. You can also
+use `--output-dir` for transcript files and `--output` for the article path.
+
+To synthesize an existing transcript directly, run:
 
 ```bash
 cargo run -- synthesize \
@@ -161,5 +175,5 @@ local unless you explicitly change that configuration.
 - `src/transcriber/` defines the shared transcription contract and Qwen
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
 - The Rust CLI accepts local media and supported YouTube URLs and writes JSON
-  and plain-text transcripts; it can also synthesize bilingual Markdown
-  articles from transcripts using a local Ollama model.
+  and plain-text transcripts; its `pipeline` command can continue from the
+  transcript to a bilingual Markdown article using a local Ollama model.
