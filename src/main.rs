@@ -5,13 +5,16 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use tempfile::Builder;
 
 const DEFAULT_MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/Qwen3-ASR-1.7B");
 // const DEFAULT_MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/Qwen3-ASR-0.6B");
 const DEFAULT_OUTPUT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/texts");
+const DEFAULT_SYNTHESIS_PROMPT: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/prompts/synthesis_prompt.md");
+const DEFAULT_ARTICLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/articles");
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod transcriber;
@@ -21,9 +24,18 @@ use transcriber::{Transcriber, qwen::QwenTranscriber};
 #[derive(Debug, Parser)]
 #[command(about = "Extract audio and transcribe it with Qwen3-ASR")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    #[command(flatten)]
+    transcription: TranscriptionArgs,
+}
+
+#[derive(Debug, clap::Args)]
+struct TranscriptionArgs {
     /// Local audio/video file or supported YouTube URL
     #[arg(long)]
-    input: PathBuf,
+    input: Option<PathBuf>,
 
     /// Directory for the JSON and text transcript files
     #[arg(long, default_value = DEFAULT_OUTPUT_DIR)]
@@ -48,6 +60,53 @@ struct Args {
     /// YouTube downloader script
     #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/downloader.py"))]
     downloader: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Validate synthesis inputs for a local LLM run
+    Synthesize(SynthesizeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct SynthesizeArgs {
+    /// Plain-text transcript file
+    #[arg(long)]
+    transcript: PathBuf,
+
+    /// Quantitative domain used to build analogies
+    #[arg(long)]
+    domain: String,
+
+    /// Source discipline; inferred from the transcript when omitted
+    #[arg(long)]
+    source_field: Option<String>,
+
+    /// Ollama model name
+    #[arg(long)]
+    model: String,
+
+    /// Synthesis instructions in Markdown
+    #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
+    prompt: PathBuf,
+
+    /// Markdown output path; defaults to articles/<transcript-stem>.md
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Ollama server base URL
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
+}
+
+struct ValidatedSynthesisInputs {
+    transcript: String,
+    prompt: String,
+    domain: String,
+    source_field: Option<String>,
+    model: String,
+    output: PathBuf,
+    ollama_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,8 +210,8 @@ fn youtube_download_command(
     command
 }
 
-fn resolve_input(args: &Args) -> Result<(PathBuf, Option<String>)> {
-    let input_text = args.input.to_string_lossy();
+fn resolve_input(args: &TranscriptionArgs, input: &Path) -> Result<(PathBuf, Option<String>)> {
+    let input_text = input.to_string_lossy();
     if input_text.starts_with("http://") || input_text.starts_with("https://") {
         let (effective_url, video_id) = normalize_youtube_url(&input_text)?;
         let audio_dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/audios"));
@@ -196,10 +255,9 @@ fn resolve_input(args: &Args) -> Result<(PathBuf, Option<String>)> {
         return Ok((downloaded, Some(result.url)));
     }
 
-    let input = args
-        .input
+    let input = input
         .canonicalize()
-        .with_context(|| format!("input file does not exist: {:?}", args.input))?;
+        .with_context(|| format!("input file does not exist: {input:?}"))?;
     if !input.is_file() {
         bail!("input is not a file: {input:?}");
     }
@@ -297,8 +355,58 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn run(args: Args) -> Result<()> {
-    let (input, source_url) = resolve_input(&args)?;
+fn read_nonempty_text(path: &Path, description: &str) -> Result<String> {
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {description} at {}", path.display()))?;
+    if contents.trim().is_empty() {
+        bail!("{description} is empty: {}", path.display());
+    }
+    Ok(contents)
+}
+
+fn default_synthesis_output(transcript_path: &Path) -> Result<PathBuf> {
+    let stem = transcript_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .context("transcript filename must be valid UTF-8")?;
+    Ok(Path::new(DEFAULT_ARTICLES_DIR).join(format!("{stem}.md")))
+}
+
+fn validate_synthesis_inputs(args: SynthesizeArgs) -> Result<ValidatedSynthesisInputs> {
+    if args.domain.trim().is_empty() {
+        bail!("Target Domain must not be empty");
+    }
+    if args.model.trim().is_empty() {
+        bail!("Ollama model must not be empty");
+    }
+    if args
+        .source_field
+        .as_ref()
+        .is_some_and(|source_field| source_field.trim().is_empty())
+    {
+        bail!("Source Field must not be empty when provided");
+    }
+
+    let transcript = read_nonempty_text(&args.transcript, "transcript")?;
+    let prompt = read_nonempty_text(&args.prompt, "synthesis prompt")?;
+    let output = match args.output {
+        Some(path) => path,
+        None => default_synthesis_output(&args.transcript)?,
+    };
+
+    Ok(ValidatedSynthesisInputs {
+        transcript,
+        prompt,
+        domain: args.domain,
+        source_field: args.source_field,
+        model: args.model,
+        output,
+        ollama_url: args.ollama_url,
+    })
+}
+
+fn run_transcription(args: TranscriptionArgs, input: PathBuf) -> Result<()> {
+    let (input, source_url) = resolve_input(&args, &input)?;
     let stem = input
         .file_stem()
         .and_then(|value| value.to_str())
@@ -336,6 +444,37 @@ fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn run(args: Args) -> Result<()> {
+    let Args {
+        command,
+        transcription,
+    } = args;
+    match command {
+        Some(Commands::Synthesize(synthesis_args)) => {
+            let inputs = validate_synthesis_inputs(synthesis_args)?;
+            eprintln!(
+                "Synthesis inputs validated ({} transcript chars, {} prompt chars; domain: {}; source field: {}; model: {}; Ollama URL: {}; output: {}). Model execution is not implemented yet.",
+                inputs.transcript.len(),
+                inputs.prompt.len(),
+                inputs.domain,
+                inputs.source_field.as_deref().unwrap_or("infer"),
+                inputs.model,
+                inputs.ollama_url,
+                inputs.output.display(),
+            );
+            Ok(())
+        }
+        None => {
+            let mut transcription = transcription;
+            let input = transcription
+                .input
+                .take()
+                .context("--input is required when transcribing")?;
+            run_transcription(transcription, input)
+        }
+    }
+}
+
 fn main() -> Result<()> {
     run(Args::parse())
 }
@@ -345,8 +484,117 @@ mod tests {
     use std::fs;
 
     use super::{
-        normalize_youtube_url, parse_download_result, write_atomic, youtube_download_command,
+        DEFAULT_ARTICLES_DIR, Path, SynthesizeArgs, default_synthesis_output,
+        normalize_youtube_url, parse_download_result, read_nonempty_text,
+        validate_synthesis_inputs, write_atomic, youtube_download_command,
     };
+
+    #[test]
+    fn synthesis_cli_accepts_required_arguments_without_changing_transcription_cli() {
+        use clap::Parser;
+
+        let synthesis = super::Args::try_parse_from([
+            "video-to-text",
+            "synthesize",
+            "--transcript",
+            "texts/example.txt",
+            "--domain",
+            "Physics",
+            "--model",
+            "qwen3:8b",
+        ])
+        .unwrap();
+        assert!(matches!(
+            synthesis.command,
+            Some(super::Commands::Synthesize(_))
+        ));
+
+        let transcription =
+            super::Args::try_parse_from(["video-to-text", "--input", "video.mp4"]).unwrap();
+        assert!(transcription.command.is_none());
+        assert_eq!(
+            transcription.transcription.input.as_deref(),
+            Some(std::path::Path::new("video.mp4"))
+        );
+    }
+
+    #[test]
+    fn validates_synthesis_files_and_uses_transcript_stem_for_default_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript_path = directory.path().join("source.txt");
+        let prompt_path = directory.path().join("prompt.md");
+        fs::write(&transcript_path, "A source transcript.").unwrap();
+        fs::write(&prompt_path, "Synthesis instructions.").unwrap();
+
+        let inputs = validate_synthesis_inputs(SynthesizeArgs {
+            transcript: transcript_path,
+            domain: "Thermodynamics".to_owned(),
+            source_field: None,
+            model: "qwen3:8b".to_owned(),
+            prompt: prompt_path,
+            output: None,
+            ollama_url: "http://127.0.0.1:11434".to_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(inputs.transcript, "A source transcript.");
+        assert_eq!(inputs.prompt, "Synthesis instructions.");
+        assert_eq!(inputs.domain, "Thermodynamics");
+        assert_eq!(
+            inputs.output,
+            Path::new(DEFAULT_ARTICLES_DIR).join("source.md")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_text_and_domain_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty_path = directory.path().join("empty.txt");
+        fs::write(&empty_path, " \n\t").unwrap();
+        assert!(read_nonempty_text(&empty_path, "transcript").is_err());
+
+        let transcript_path = directory.path().join("source.txt");
+        let prompt_path = directory.path().join("prompt.md");
+        fs::write(&transcript_path, "Transcript").unwrap();
+        fs::write(&prompt_path, "Prompt").unwrap();
+        assert!(
+            validate_synthesis_inputs(SynthesizeArgs {
+                transcript: transcript_path,
+                domain: "  ".to_owned(),
+                source_field: None,
+                model: "qwen3:8b".to_owned(),
+                prompt: prompt_path,
+                output: None,
+                ollama_url: "http://127.0.0.1:11434".to_owned(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reports_path_when_input_is_missing_or_not_utf8() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing_path = directory.path().join("missing.txt");
+        let missing_error = read_nonempty_text(&missing_path, "transcript")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_error.contains(&missing_path.display().to_string()));
+
+        let invalid_path = directory.path().join("invalid.txt");
+        fs::write(&invalid_path, [0xff]).unwrap();
+        let invalid_error = read_nonempty_text(&invalid_path, "transcript")
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_error.contains(&invalid_path.display().to_string()));
+    }
+
+    #[test]
+    fn default_output_uses_transcript_filename_stem() {
+        assert_eq!(
+            default_synthesis_output(Path::new("texts/example.txt")).unwrap(),
+            Path::new(DEFAULT_ARTICLES_DIR).join("example.md")
+        );
+    }
 
     #[test]
     fn atomically_replaces_transcript_file() {
