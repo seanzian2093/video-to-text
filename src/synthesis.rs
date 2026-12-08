@@ -3,9 +3,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use tempfile::Builder;
 
 const DEFAULT_ARTICLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/articles");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Provider {
+    #[default]
+    Ollama,
+    Openai,
+}
 
 #[derive(Debug)]
 pub struct Inputs {
@@ -17,6 +25,15 @@ pub struct Inputs {
     pub output: PathBuf,
 }
 
+pub struct InputOptions {
+    pub provider: Provider,
+    pub domains: Vec<String>,
+    pub source_field: Option<String>,
+    pub model: Option<String>,
+    pub default_ollama_model: String,
+    pub output: Option<PathBuf>,
+}
+
 pub struct GenerationPrompt {
     pub system_instructions: String,
     pub user_content: String,
@@ -25,42 +42,74 @@ pub struct GenerationPrompt {
 pub fn load_inputs(
     transcript_path: &Path,
     prompt_path: &Path,
-    domains: Vec<String>,
-    source_field: Option<String>,
-    model: String,
-    output: Option<PathBuf>,
+    options: InputOptions,
 ) -> Result<Inputs> {
-    if domains.is_empty() || domains.iter().any(|domain| domain.trim().is_empty()) {
+    if options.domains.is_empty()
+        || options
+            .domains
+            .iter()
+            .any(|domain| domain.trim().is_empty())
+    {
         bail!("provide at least one non-empty Target Domain");
     }
-    if model.trim().is_empty() {
-        bail!("synthesis model must not be empty");
-    }
-    if source_field
+    if options
+        .source_field
         .as_ref()
         .is_some_and(|source_field| source_field.trim().is_empty())
     {
         bail!("Source Field must not be empty when provided");
     }
+    let model = resolve_model(
+        options.provider,
+        options.model,
+        &options.default_ollama_model,
+    )?;
 
     let transcript = read_nonempty_text(transcript_path, "transcript")?;
     let prompt = read_nonempty_text(prompt_path, "synthesis prompt")?;
-    let output = match output {
+    let output = match options.output {
         Some(path) => path,
         None => default_output(transcript_path)?,
     };
-
     Ok(Inputs {
         transcript,
         prompt,
-        domains: domains
+        domains: options
+            .domains
             .into_iter()
             .map(|domain| domain.trim().to_owned())
             .collect(),
-        source_field: source_field.map(|source_field| source_field.trim().to_owned()),
-        model: model.trim().to_owned(),
+        source_field: options
+            .source_field
+            .map(|source_field| source_field.trim().to_owned()),
+        model,
         output,
     })
+}
+
+pub fn resolve_model(
+    provider: Provider,
+    requested_model: Option<String>,
+    default_ollama_model: &str,
+) -> Result<String> {
+    match requested_model {
+        Some(model) if !model.trim().is_empty() => Ok(model.trim().to_owned()),
+        Some(_) => bail!("synthesis model must not be empty"),
+        None if provider == Provider::Ollama => Ok(default_ollama_model.to_owned()),
+        None => bail!("--model is required when using the OpenAI provider"),
+    }
+}
+
+pub fn validate_provider_credentials(
+    provider: Provider,
+    openai_api_key: Option<&str>,
+) -> Result<()> {
+    if provider == Provider::Openai
+        && openai_api_key.is_none_or(|api_key| api_key.trim().is_empty())
+    {
+        bail!("OPENAI_API_KEY must be set and non-empty when using the OpenAI provider");
+    }
+    Ok(())
 }
 
 pub fn build_prompt(inputs: &Inputs) -> Result<GenerationPrompt> {
@@ -151,7 +200,10 @@ fn default_output(transcript_path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::fs;
 
-    use super::{Inputs, build_prompt, default_output, load_inputs, save_article};
+    use super::{
+        InputOptions, Inputs, Provider, build_prompt, default_output, load_inputs, resolve_model,
+        save_article, validate_provider_credentials,
+    };
 
     #[test]
     fn builds_provider_neutral_prompt_with_source_and_domains() {
@@ -207,10 +259,14 @@ mod tests {
         let inputs = load_inputs(
             &transcript_path,
             &prompt_path,
-            vec![" Actuarial Science ".to_owned()],
-            None,
-            " model ".to_owned(),
-            None,
+            InputOptions {
+                provider: Provider::Ollama,
+                domains: vec![" Actuarial Science ".to_owned()],
+                source_field: None,
+                model: Some(" model ".to_owned()),
+                default_ollama_model: "ollama-default".to_owned(),
+                output: None,
+            },
         )
         .unwrap();
 
@@ -233,10 +289,14 @@ mod tests {
             load_inputs(
                 &transcript_path,
                 &prompt_path,
-                vec![" ".to_owned()],
-                None,
-                "model".to_owned(),
-                None
+                InputOptions {
+                    provider: Provider::Ollama,
+                    domains: vec![" ".to_owned()],
+                    source_field: None,
+                    model: Some("model".to_owned()),
+                    default_ollama_model: "ollama-default".to_owned(),
+                    output: None,
+                }
             )
             .is_err()
         );
@@ -245,14 +305,40 @@ mod tests {
         let error = load_inputs(
             &missing_path,
             &prompt_path,
-            vec!["Physics".to_owned()],
-            None,
-            "model".to_owned(),
-            None,
+            InputOptions {
+                provider: Provider::Ollama,
+                domains: vec!["Physics".to_owned()],
+                source_field: None,
+                model: Some("model".to_owned()),
+                default_ollama_model: "ollama-default".to_owned(),
+                output: None,
+            },
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains(&missing_path.display().to_string()));
+    }
+
+    #[test]
+    fn resolves_provider_specific_model_defaults_and_requirements() {
+        assert_eq!(
+            resolve_model(Provider::Ollama, None, "gemma4:31b").unwrap(),
+            "gemma4:31b"
+        );
+        assert_eq!(
+            resolve_model(Provider::Openai, Some("model-x".to_owned()), "gemma4:31b").unwrap(),
+            "model-x"
+        );
+        assert!(resolve_model(Provider::Openai, None, "gemma4:31b").is_err());
+        assert!(resolve_model(Provider::Ollama, Some(" ".to_owned()), "gemma4:31b").is_err());
+    }
+
+    #[test]
+    fn requires_openai_key_only_for_openai_provider() {
+        assert!(validate_provider_credentials(Provider::Ollama, None).is_ok());
+        assert!(validate_provider_credentials(Provider::Openai, None).is_err());
+        assert!(validate_provider_credentials(Provider::Openai, Some(" ")).is_err());
+        assert!(validate_provider_credentials(Provider::Openai, Some("secret")).is_ok());
     }
 
     #[test]

@@ -23,13 +23,14 @@ mod synthesis;
 mod transcriber;
 
 use synthesis::{
-    Inputs as SynthesisInputs, build_prompt, load_inputs, save_article, validate_generated_content,
-    write_atomic,
+    InputOptions as SynthesisInputOptions, Inputs as SynthesisInputs,
+    Provider as SynthesisProvider, build_prompt, load_inputs, resolve_model, save_article,
+    validate_generated_content, validate_provider_credentials, write_atomic,
 };
 use transcriber::{Transcriber, qwen::QwenTranscriber};
 
 #[derive(Debug, Parser)]
-#[command(about = "Transcribe media with Qwen3-ASR or synthesize transcripts with local Ollama")]
+#[command(about = "Transcribe media or synthesize transcripts with Ollama or OpenAI")]
 struct Args {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -73,7 +74,7 @@ struct TranscriptionArgs {
 enum Commands {
     /// Download or load media, transcribe it, then synthesize an article
     Pipeline(PipelineArgs),
-    /// Synthesize a transcript with a local Ollama model
+    /// Synthesize a transcript with Ollama or OpenAI
     Synthesize(SynthesizeArgs),
 }
 
@@ -118,13 +119,17 @@ struct PipelineArgs {
     )]
     domains: Vec<String>,
 
+    /// Synthesis provider
+    #[arg(long, value_enum, default_value = "ollama")]
+    provider: SynthesisProvider,
+
     /// Source discipline used by the synthesis prompt
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Ollama model name
-    #[arg(long, default_value = DEFAULT_SYNTHESIS_MODEL)]
-    synthesis_model: String,
+    /// Synthesis model (defaults to Ollama's model; required for OpenAI)
+    #[arg(long)]
+    synthesis_model: Option<String>,
 
     /// Synthesis instructions in Markdown
     #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
@@ -134,7 +139,7 @@ struct PipelineArgs {
     #[arg(long)]
     output: Option<PathBuf>,
 
-    /// Ollama server base URL
+    /// Ollama server base URL (used only with --provider ollama)
     #[arg(long, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
 }
@@ -156,13 +161,17 @@ struct SynthesizeArgs {
     )]
     domains: Vec<String>,
 
+    /// Synthesis provider
+    #[arg(long, value_enum, default_value = "ollama")]
+    provider: SynthesisProvider,
+
     /// Source discipline used by the synthesis prompt
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Ollama model name
-    #[arg(long, default_value = DEFAULT_SYNTHESIS_MODEL)]
-    model: String,
+    /// Synthesis model (defaults to Ollama's model; required for OpenAI)
+    #[arg(long)]
+    model: Option<String>,
 
     /// Synthesis instructions in Markdown
     #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
@@ -172,7 +181,7 @@ struct SynthesizeArgs {
     #[arg(long)]
     output: Option<PathBuf>,
 
-    /// Ollama server base URL
+    /// Ollama server base URL (used only with --provider ollama)
     #[arg(long, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
 }
@@ -531,28 +540,56 @@ fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
 }
 
 fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
+    let provider = args.provider;
     let ollama_url = args.ollama_url;
+    let model = resolve_model(provider, args.model, DEFAULT_SYNTHESIS_MODEL)?;
+    validate_synthesis_provider(provider)?;
     let inputs = load_inputs(
         &args.transcript,
         &args.prompt,
-        args.domains,
-        args.source_field,
-        args.model,
-        args.output,
+        SynthesisInputOptions {
+            provider,
+            domains: args.domains,
+            source_field: args.source_field,
+            model: Some(model),
+            default_ollama_model: DEFAULT_SYNTHESIS_MODEL.to_owned(),
+            output: args.output,
+        },
     )?;
     eprintln!(
-        "Sending synthesis request to Ollama (\n\tdomains: {};\n \tsource field: {};\n \tmodel: {};\n \toutput: {}\n).",
+        "Preparing {} synthesis (\n\tdomains: {};\n \tsource field: {};\n \tmodel: {};\n \toutput: {}\n).",
+        match provider {
+            SynthesisProvider::Ollama => "Ollama",
+            SynthesisProvider::Openai => "OpenAI",
+        },
         inputs.domains.join(", "),
         inputs.source_field.as_deref().unwrap_or("infer"),
         inputs.model,
         inputs.output.display(),
     );
-    let output_path = run_synthesis(&inputs, &ollama_url)?;
+    let output_path = match provider {
+        SynthesisProvider::Ollama => run_synthesis(&inputs, &ollama_url)?,
+        SynthesisProvider::Openai => {
+            bail!("OpenAI synthesis is selected but its API adapter is not implemented yet")
+        }
+    };
     eprintln!("Saved synthesized article to {}", output_path.display());
     Ok(output_path)
 }
 
+fn validate_synthesis_provider(provider: SynthesisProvider) -> Result<()> {
+    let api_key = match provider {
+        SynthesisProvider::Ollama => None,
+        SynthesisProvider::Openai => std::env::var("OPENAI_API_KEY").ok(),
+    };
+    validate_provider_credentials(provider, api_key.as_deref())
+}
+
 fn run_pipeline(args: PipelineArgs) -> Result<()> {
+    let synthesis_model =
+        resolve_model(args.provider, args.synthesis_model, DEFAULT_SYNTHESIS_MODEL)?;
+    validate_synthesis_provider(args.provider)?;
+
     let transcription_args = TranscriptionArgs {
         input: Some(args.input),
         output_dir: args.output_dir,
@@ -567,8 +604,9 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     let synthesis_args = SynthesizeArgs {
         transcript: transcript_path,
         domains: args.domains,
+        provider: args.provider,
         source_field: args.source_field,
-        model: args.synthesis_model,
+        model: Some(synthesis_model),
         prompt: args.prompt,
         output: args.output,
         ollama_url: args.ollama_url,
@@ -605,7 +643,7 @@ mod tests {
         parse_download_result, parse_ollama_chat_response, run_synthesis, send_synthesis_request,
         write_atomic, youtube_download_command,
     };
-    use crate::synthesis::Inputs as SynthesisInputs;
+    use crate::synthesis::{Inputs as SynthesisInputs, Provider as SynthesisProvider};
 
     fn synthesis_inputs() -> SynthesisInputs {
         SynthesisInputs {
@@ -805,6 +843,8 @@ mod tests {
             "synthesize",
             "--transcript",
             "texts/example.txt",
+            "--provider",
+            "ollama",
             "--domains",
             "Actuarial Science",
             "Data Science",
@@ -817,6 +857,23 @@ mod tests {
             Some(super::Commands::Synthesize(_))
         ));
 
+        let openai = super::Args::try_parse_from([
+            "video-to-text",
+            "synthesize",
+            "--transcript",
+            "texts/example.txt",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-model",
+        ])
+        .unwrap();
+        let Some(super::Commands::Synthesize(openai)) = openai.command else {
+            panic!("expected synthesize subcommand");
+        };
+        assert_eq!(openai.provider, SynthesisProvider::Openai);
+        assert_eq!(openai.model.as_deref(), Some("gpt-model"));
+
         let defaults = super::Args::try_parse_from([
             "video-to-text",
             "synthesize",
@@ -827,6 +884,8 @@ mod tests {
         let Some(super::Commands::Synthesize(defaults)) = defaults.command else {
             panic!("expected synthesize subcommand");
         };
+        assert_eq!(defaults.provider, SynthesisProvider::Ollama);
+        assert_eq!(defaults.model, None);
         assert_eq!(
             defaults.domains,
             vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
@@ -871,6 +930,8 @@ mod tests {
             "local-asr",
             "--synthesis-model",
             "gemma4:31b",
+            "--provider",
+            "openai",
             "--domains",
             "Actuarial Science",
             "Data Science",
@@ -882,7 +943,8 @@ mod tests {
         };
         assert_eq!(pipeline.input, Path::new("https://youtu.be/jHHpEEm4w1M"));
         assert_eq!(pipeline.asr_model, "local-asr");
-        assert_eq!(pipeline.synthesis_model, "gemma4:31b");
+        assert_eq!(pipeline.synthesis_model.as_deref(), Some("gemma4:31b"));
+        assert_eq!(pipeline.provider, SynthesisProvider::Openai);
         assert_eq!(
             pipeline.domains,
             vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
@@ -899,6 +961,8 @@ mod tests {
             defaults.domains,
             vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
         );
+        assert_eq!(defaults.provider, SynthesisProvider::Ollama);
+        assert_eq!(defaults.synthesis_model, None);
     }
 
     #[test]
