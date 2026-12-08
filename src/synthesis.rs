@@ -70,7 +70,7 @@ pub fn load_inputs(
     let prompt = read_nonempty_text(prompt_path, "synthesis prompt")?;
     let output = match options.output {
         Some(path) => path,
-        None => default_output(transcript_path)?,
+        None => default_output(transcript_path, &model)?,
     };
     Ok(Inputs {
         transcript,
@@ -199,21 +199,25 @@ fn read_nonempty_text(path: &Path, description: &str) -> Result<String> {
     Ok(contents)
 }
 
-fn default_output(transcript_path: &Path) -> Result<PathBuf> {
+fn default_output(transcript_path: &Path, model: &str) -> Result<PathBuf> {
     let stem = transcript_path
         .file_stem()
         .and_then(|value| value.to_str())
         .context("transcript filename must be valid UTF-8")?;
-    Ok(Path::new(DEFAULT_ARTICLES_DIR).join(format!("{stem}.md")))
+    let filename_model = model.replace('/', "-").replace('\\', "-");
+    Ok(Path::new(DEFAULT_ARTICLES_DIR)
+        .join(stem)
+        .join(format!("{stem}-{filename_model}.md")))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::{
-        InputOptions, Inputs, Provider, build_prompt, default_output, load_inputs, resolve_model,
-        save_article, validate_provider_credentials,
+        DEFAULT_ARTICLES_DIR, InputOptions, Inputs, Provider, build_prompt, default_output,
+        load_inputs, resolve_model, save_article, validate_provider_credentials,
     };
 
     #[test]
@@ -285,7 +289,30 @@ mod tests {
         assert_eq!(inputs.prompt, "Instructions");
         assert_eq!(inputs.domains, vec!["Actuarial Science"]);
         assert_eq!(inputs.model, "model");
-        assert_eq!(inputs.output, default_output(&transcript_path).unwrap());
+        assert_eq!(
+            inputs.output,
+            default_output(&transcript_path, "model").unwrap()
+        );
+    }
+
+    #[test]
+    fn defaults_article_output_to_audio_id_subdirectory_and_model_filename() {
+        let output = default_output(Path::new("texts/audio-id.txt"), "gemma4:31b").unwrap();
+
+        assert_eq!(
+            output,
+            Path::new(DEFAULT_ARTICLES_DIR).join("audio-id/audio-id-gemma4:31b.md")
+        );
+    }
+
+    #[test]
+    fn replaces_model_path_separators_in_default_article_filename() {
+        let output = default_output(Path::new("texts/audio-id.txt"), r"org/model\tag").unwrap();
+
+        assert_eq!(
+            output,
+            Path::new(DEFAULT_ARTICLES_DIR).join("audio-id/audio-id-org-model-tag.md")
+        );
     }
 
     #[test]
@@ -368,7 +395,7 @@ mod tests {
     #[test]
     fn saves_nonempty_article_with_trailing_newline() {
         let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("articles/article.md");
+        let output = directory.path().join("articles/audio-id/audio-id.md");
 
         save_article(&output, "# Article".to_owned()).unwrap();
 

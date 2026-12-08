@@ -139,7 +139,7 @@ struct PipelineArgs {
     #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
     prompt: PathBuf,
 
-    /// Markdown output path; defaults to articles/<transcript-stem>.md
+    /// Markdown output path; defaults to articles/<audio-id>/<audio-id>-<model>.md
     #[arg(long)]
     output: Option<PathBuf>,
 
@@ -181,7 +181,7 @@ struct SynthesizeArgs {
     #[arg(long, default_value = DEFAULT_SYNTHESIS_PROMPT)]
     prompt: PathBuf,
 
-    /// Markdown output path; defaults to articles/<transcript-stem>.md
+    /// Markdown output path; defaults to articles/<audio-id>/<audio-id>-<model>.md
     #[arg(long)]
     output: Option<PathBuf>,
 

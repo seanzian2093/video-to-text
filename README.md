@@ -144,11 +144,14 @@ cargo run -- pipeline --input "https://youtu.be/ZJ5ENlkrFys"
 
 The pipeline downloads the audio, writes the transcript files under `texts/`,
 then sends the generated `.txt` transcript to the selected synthesis provider
-(Ollama by default) and saves the article under `articles/`. It uses the
-Qwen3-ASR defaults for transcription and the synthesis defaults described
-below. Override the ASR model with `--asr-model`; override the Ollama model
-with `--synthesis-model`. You can also use `--output-dir` for transcript files
-and `--output` for the article path.
+(Ollama by default) and saves the article under
+`articles/<audio-id>/<audio-id>-<model>.md`. It uses the input audio's ID
+(filename stem) for the folder name and the selected synthesis model in the
+filename. The pipeline uses the Qwen3-ASR defaults for
+transcription and the synthesis defaults described below. Override the ASR
+model with `--asr-model`; override the Ollama model with `--synthesis-model`.
+You can also use `--output-dir` for transcript files and `--output` for the
+article path.
 
 To synthesize an existing transcript directly, run:
 
@@ -160,12 +163,15 @@ cargo run -- synthesize \
   --model gemma4:31b
 ```
 
-The synthesis CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
-`articles/<transcript-stem>.md` output path, the `Actuarial Science` and
-`Data Science` Target Domains, the `Psychology` Source Field, the `gemma4:31b`
-model, and the local Ollama endpoint `http://127.0.0.1:11434`. For example,
-the command above saves the article to `articles/ZJ5ENlkrFys.md`. Override
-these values with
+The synthesis CLI defaults to the `prompts/synthesis_prompt.md` instructions,
+the `articles/<transcript-stem>/<transcript-stem>-<model>.md` output path, the
+`Actuarial Science` and `Data Science` Target Domains, the `Psychology` Source
+Field, the `gemma4:31b` model, and the local Ollama endpoint
+`http://127.0.0.1:11434`. For example,
+the command above saves the article to
+`articles/ZJ5ENlkrFys/ZJ5ENlkrFys-gemma4:31b.md`. The transcript stem is used as
+the audio ID. Model-name path separators are replaced with hyphens in the
+filename. Override these values with
 `--prompt`, `--output`, `--domains`, `--source-field`, `--model`, or
 `--ollama-url`. Pass multiple domains as space-separated values or a
 comma-separated list, for example `--domains "Actuarial Science" "Data Science"`.
@@ -215,7 +221,7 @@ transcript by selecting OpenAI and supplying an OpenAI model:
 ```bash
 cargo run -- synthesize \
   --provider openai \
-  --model "your-openai-model" \
+  --model "gpt-6.2-astra" \
   --transcript texts/ZJ5ENlkrFys.txt
 ```
 
@@ -269,7 +275,7 @@ available to your Google AI Studio project:
 ```bash
 cargo run -- synthesize \
   --provider gemini \
-  --model "gemini-flash-lite-latest" \
+  --model "gemini-4-hydrogen" \
   --transcript texts/xyYYd0RoANI.txt
 ```
 
