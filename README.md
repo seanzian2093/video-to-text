@@ -146,19 +146,22 @@ To synthesize an existing transcript directly, run:
 ```bash
 cargo run -- synthesize \
   --transcript texts/ZJ5ENlkrFys.txt \
-  --domain "Actuarial Science" \
+  --domains "Actuarial Science" "Physics" \
   --source-field "Psychology" \
   --model gemma4:31b
 ```
 
 The CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
-`articles/<transcript-stem>.md` output path, the `Actuarial Science` Target
-Domain, the `Psychology` Source Field, the `gemma4:31b` model, and the local
-Ollama endpoint `http://127.0.0.1:11434`. For example, the command above saves
-the article to `articles/ZJ5ENlkrFys.md`. Override these values with
-`--prompt`, `--output`, `--domain`, `--source-field`, `--model`, or
-`--ollama-url`. Synthesis does not require the Python ASR environment or
-FFmpeg.
+`articles/<transcript-stem>.md` output path, the `Actuarial Science` and
+`Physics` Target Domains, the `Psychology` Source Field, the `gemma4:31b`
+model, and the local Ollama endpoint `http://127.0.0.1:11434`. For example,
+the command above saves the article to `articles/ZJ5ENlkrFys.md`. Override
+these values with
+`--prompt`, `--output`, `--domains`, `--source-field`, `--model`, or
+`--ollama-url`. Pass multiple domains as space-separated values or a
+comma-separated list, for example `--domains "Actuarial Science" "Physics"`.
+The same `--domains` option is available to the `pipeline` command. Synthesis
+does not require the Python ASR environment or FFmpeg.
 
 By default, the transcript and prompt are sent to the Ollama service on the
 same machine; no cloud LLM API is used. If you override `--ollama-url`, the
