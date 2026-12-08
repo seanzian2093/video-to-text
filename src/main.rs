@@ -17,6 +17,7 @@ const DEFAULT_SYNTHESIS_PROMPT: &str =
 const DEFAULT_SYNTHESIS_DOMAINS: [&str; 2] = ["Actuarial Science", "Data Science"];
 const DEFAULT_SOURCE_FIELD: &str = "Psychology";
 const DEFAULT_SYNTHESIS_MODEL: &str = "gemma4:31b";
+const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod synthesis;
@@ -207,6 +208,31 @@ struct OllamaChatResponse {
 #[derive(Debug, Deserialize)]
 struct OllamaChatResponseMessage {
     content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiResponsesRequest {
+    model: String,
+    instructions: String,
+    input: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiResponsesResponse {
+    output: Vec<OpenAiOutputItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiOutputItem {
+    #[serde(default)]
+    content: Vec<OpenAiOutputContent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiOutputContent {
+    #[serde(rename = "type")]
+    content_type: String,
+    text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -496,6 +522,62 @@ fn run_synthesis(inputs: &SynthesisInputs, ollama_url: &str) -> Result<PathBuf> 
     save_article(&inputs.output, content)
 }
 
+fn build_openai_responses_request(inputs: &SynthesisInputs) -> Result<OpenAiResponsesRequest> {
+    let prompt = build_prompt(inputs)?;
+    Ok(OpenAiResponsesRequest {
+        model: inputs.model.clone(),
+        instructions: prompt.system_instructions,
+        input: prompt.user_content,
+    })
+}
+
+fn send_openai_synthesis_request(
+    inputs: &SynthesisInputs,
+    api_key: &str,
+    endpoint: &str,
+) -> Result<String> {
+    let request = build_openai_responses_request(inputs)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30 * 60))
+        .build()
+        .context("failed to create OpenAI HTTP client")?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .json(&request)
+        .send()
+        .context("failed to send request to OpenAI Responses API")?
+        .error_for_status()
+        .context("OpenAI Responses API returned an unsuccessful HTTP status")?;
+
+    let response_body = response
+        .text()
+        .context("failed to read OpenAI Responses API response body")?;
+    parse_openai_responses_response(&response_body)
+}
+
+fn parse_openai_responses_response(response_body: &str) -> Result<String> {
+    let response: OpenAiResponsesResponse = serde_json::from_str(response_body)
+        .context("OpenAI Responses API returned invalid response JSON")?;
+    let content = response
+        .output
+        .into_iter()
+        .flat_map(|item| item.content)
+        .filter(|item| item.content_type == "output_text")
+        .filter_map(|item| item.text)
+        .collect::<String>();
+    validate_generated_content(content)
+}
+
+fn run_openai_synthesis(
+    inputs: &SynthesisInputs,
+    api_key: &str,
+    endpoint: &str,
+) -> Result<PathBuf> {
+    let content = send_openai_synthesis_request(inputs, api_key, endpoint)?;
+    save_article(&inputs.output, content)
+}
+
 fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
     let input = args
         .input
@@ -543,7 +625,7 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     let provider = args.provider;
     let ollama_url = args.ollama_url;
     let model = resolve_model(provider, args.model, DEFAULT_SYNTHESIS_MODEL)?;
-    validate_synthesis_provider(provider)?;
+    let api_key = synthesis_api_key(provider)?;
     let inputs = load_inputs(
         &args.transcript,
         &args.prompt,
@@ -569,26 +651,30 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     );
     let output_path = match provider {
         SynthesisProvider::Ollama => run_synthesis(&inputs, &ollama_url)?,
-        SynthesisProvider::Openai => {
-            bail!("OpenAI synthesis is selected but its API adapter is not implemented yet")
-        }
+        SynthesisProvider::Openai => run_openai_synthesis(
+            &inputs,
+            api_key
+                .as_deref()
+                .context("OPENAI_API_KEY is unavailable for OpenAI synthesis")?,
+            OPENAI_RESPONSES_ENDPOINT,
+        )?,
     };
     eprintln!("Saved synthesized article to {}", output_path.display());
     Ok(output_path)
 }
 
-fn validate_synthesis_provider(provider: SynthesisProvider) -> Result<()> {
+fn synthesis_api_key(provider: SynthesisProvider) -> Result<Option<String>> {
     let api_key = match provider {
         SynthesisProvider::Ollama => None,
         SynthesisProvider::Openai => std::env::var("OPENAI_API_KEY").ok(),
     };
-    validate_provider_credentials(provider, api_key.as_deref())
+    validate_provider_credentials(provider, api_key.as_deref()).map(|()| api_key)
 }
 
 fn run_pipeline(args: PipelineArgs) -> Result<()> {
     let synthesis_model =
         resolve_model(args.provider, args.synthesis_model, DEFAULT_SYNTHESIS_MODEL)?;
-    validate_synthesis_provider(args.provider)?;
+    let _ = synthesis_api_key(args.provider)?;
 
     let transcription_args = TranscriptionArgs {
         input: Some(args.input),
@@ -639,9 +725,10 @@ mod tests {
     use std::fs;
 
     use super::{
-        Path, build_ollama_chat_request, normalize_youtube_url, ollama_chat_endpoint,
-        parse_download_result, parse_ollama_chat_response, run_synthesis, send_synthesis_request,
-        write_atomic, youtube_download_command,
+        Path, build_ollama_chat_request, build_openai_responses_request, normalize_youtube_url,
+        ollama_chat_endpoint, parse_download_result, parse_ollama_chat_response,
+        parse_openai_responses_response, run_openai_synthesis, run_synthesis,
+        send_synthesis_request, write_atomic, youtube_download_command,
     };
     use crate::synthesis::{Inputs as SynthesisInputs, Provider as SynthesisProvider};
 
@@ -699,6 +786,57 @@ mod tests {
             )
         });
         (format!("http://{address}"), server)
+    }
+
+    fn mock_openai_server(
+        status: &'static str,
+        response: &'static str,
+    ) -> (
+        String,
+        std::thread::JoinHandle<(String, String, serde_json::Value)>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+
+            let mut headers = String::new();
+            let mut content_length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push_str(&header);
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+            (
+                request_line,
+                headers,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        });
+        (format!("http://{address}/v1/responses"), server)
     }
 
     #[test]
@@ -779,6 +917,117 @@ mod tests {
         );
         assert_eq!(request_body["stream"], false);
         assert_eq!(response, "ok");
+    }
+
+    #[test]
+    fn builds_responses_request_with_instructions_and_input() {
+        let inputs = synthesis_inputs();
+        let request = build_openai_responses_request(&inputs).unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(serialized["model"], "qwen3:8b");
+        assert_eq!(
+            serialized["instructions"],
+            "Follow these synthesis instructions."
+        );
+        assert!(
+            serialized["input"]
+                .as_str()
+                .unwrap()
+                .contains("Target Domains: Thermodynamics")
+        );
+        assert!(
+            serialized["input"]
+                .as_str()
+                .unwrap()
+                .contains(r#""A source text.\nWith a second line.""#)
+        );
+    }
+
+    #[test]
+    fn parses_responses_text_and_rejects_malformed_or_empty_output() {
+        let response = parse_openai_responses_response(
+            r##"{"output":[{"type":"message","content":[{"type":"output_text","text":"# Article"},{"type":"output_text","text":"\nText."}]}]}"##,
+        )
+        .unwrap();
+        assert_eq!(response, "# Article\nText.");
+
+        assert!(parse_openai_responses_response("not json").is_err());
+        assert!(
+            parse_openai_responses_response(r#"{"output":[{"type":"message","content":[]}]}"#)
+                .is_err()
+        );
+        assert!(
+            parse_openai_responses_response(
+                r#"{"output":[{"type":"message","content":[{"type":"refusal","refusal":"No"}]}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sends_responses_request_with_bearer_auth_and_saves_generated_article() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("articles/source.md");
+        let (endpoint, server) = mock_openai_server(
+            "200 OK",
+            r##"{"output":[{"type":"message","content":[{"type":"output_text","text":"# Synthesis\n\nGenerated article."}]}]}"##,
+        );
+        let mut inputs = synthesis_inputs();
+        inputs.output = output.clone();
+
+        let saved_path = run_openai_synthesis(&inputs, "local-test-key", &endpoint).unwrap();
+        let (request_line, headers, request_body) = server.join().unwrap();
+
+        assert!(request_line.starts_with("POST /v1/responses HTTP/"));
+        assert!(
+            headers
+                .lines()
+                .any(|header| header.eq_ignore_ascii_case("authorization: Bearer local-test-key"))
+        );
+        assert_eq!(request_body["model"], "qwen3:8b");
+        assert_eq!(
+            request_body["instructions"],
+            "Follow these synthesis instructions."
+        );
+        assert!(!request_body.to_string().contains("local-test-key"));
+        assert_eq!(saved_path, output);
+        assert_eq!(
+            fs::read_to_string(saved_path).unwrap(),
+            "# Synthesis\n\nGenerated article.\n"
+        );
+    }
+
+    #[test]
+    fn does_not_save_openai_output_for_http_or_response_errors() {
+        let failures = [
+            ("200 OK", "not json", "malformed response"),
+            (
+                "200 OK",
+                r#"{"output":[{"type":"message","content":[]}]}"#,
+                "empty response",
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"message":"unavailable"}}"#,
+                "http error",
+            ),
+        ];
+
+        for (status, response, case) in failures {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("articles/source.md");
+            let (endpoint, server) = mock_openai_server(status, response);
+            let mut inputs = synthesis_inputs();
+            inputs.output = output.clone();
+
+            assert!(
+                run_openai_synthesis(&inputs, "local-test-key", &endpoint).is_err(),
+                "{case}"
+            );
+            let _ = server.join().unwrap();
+            assert!(!output.exists(), "{case}");
+        }
     }
 
     #[test]
