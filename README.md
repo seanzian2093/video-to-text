@@ -218,10 +218,25 @@ Source the script again in a new terminal session.
 With the key available in the process environment, synthesize an existing
 transcript by selecting OpenAI and supplying an OpenAI model:
 
+- GPT-6.2-Astra
+
+Best when translation quality, nuanced summarization, complex synthesis, and accuracy are top priorities.
+
 ```bash
 cargo run -- synthesize \
   --provider openai \
   --model "gpt-6.2-astra" \
+  --transcript texts/ZJ5ENlkrFys.txt
+```
+
+- GPT-6.2-Sol
+
+Starting point for production text-generation applications. Good balance of quality and cost.
+
+```bash
+cargo run -- synthesize \
+  --provider openai \
+  --model "gpt-6.2-sol" \
   --transcript texts/ZJ5ENlkrFys.txt
 ```
 
