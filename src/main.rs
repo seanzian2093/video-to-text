@@ -18,6 +18,7 @@ const DEFAULT_SYNTHESIS_DOMAINS: [&str; 2] = ["Actuarial Science", "Data Science
 const DEFAULT_SOURCE_FIELD: &str = "Psychology";
 const DEFAULT_SYNTHESIS_MODEL: &str = "gemma4:31b";
 const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod synthesis;
@@ -31,7 +32,9 @@ use synthesis::{
 use transcriber::{Transcriber, qwen::QwenTranscriber};
 
 #[derive(Debug, Parser)]
-#[command(about = "Transcribe media locally or synthesize transcripts with Ollama or OpenAI")]
+#[command(
+    about = "Transcribe media locally or synthesize transcripts with Ollama, OpenAI, or Gemini"
+)]
 struct Args {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -75,7 +78,7 @@ struct TranscriptionArgs {
 enum Commands {
     /// Download or load media, transcribe it, then synthesize an article
     Pipeline(PipelineArgs),
-    /// Synthesize a transcript with Ollama or OpenAI
+    /// Synthesize a transcript with Ollama, OpenAI, or Gemini
     Synthesize(SynthesizeArgs),
 }
 
@@ -128,7 +131,7 @@ struct PipelineArgs {
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to Ollama's model; required for OpenAI)
+    /// Synthesis model (defaults to Ollama's model; required for OpenAI and Gemini)
     #[arg(long)]
     synthesis_model: Option<String>,
 
@@ -170,7 +173,7 @@ struct SynthesizeArgs {
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to Ollama's model; required for OpenAI)
+    /// Synthesis model (defaults to Ollama's model; required for OpenAI and Gemini)
     #[arg(long)]
     model: Option<String>,
 
@@ -233,6 +236,55 @@ struct OpenAiOutputContent {
     #[serde(rename = "type")]
     content_type: String,
     text: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiGenerateContentRequest {
+    system_instruction: GeminiContent,
+    contents: [GeminiContent; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct GeminiContent {
+    parts: [GeminiPart; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct GeminiPart {
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiGenerateContentResponse {
+    #[serde(default)]
+    candidates: Vec<GeminiCandidate>,
+    #[serde(rename = "promptFeedback")]
+    prompt_feedback: Option<GeminiPromptFeedback>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiCandidate {
+    content: Option<GeminiContentResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiContentResponse {
+    #[serde(default)]
+    parts: Vec<GeminiPartResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiPartResponse {
+    text: Option<String>,
+    #[serde(default)]
+    thought: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiPromptFeedback {
+    #[serde(rename = "blockReason")]
+    block_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -578,6 +630,109 @@ fn run_openai_synthesis(
     save_article(&inputs.output, content)
 }
 
+fn build_gemini_generate_content_request(
+    inputs: &SynthesisInputs,
+) -> Result<GeminiGenerateContentRequest> {
+    let prompt = build_prompt(inputs)?;
+    Ok(GeminiGenerateContentRequest {
+        system_instruction: GeminiContent {
+            parts: [GeminiPart {
+                text: prompt.system_instructions,
+            }],
+        },
+        contents: [GeminiContent {
+            parts: [GeminiPart {
+                text: prompt.user_content,
+            }],
+        }],
+    })
+}
+
+fn gemini_generate_content_endpoint(model: &str, base_url: &str) -> Result<Url> {
+    let mut endpoint =
+        Url::parse(base_url).with_context(|| format!("invalid Gemini API URL: {base_url}"))?;
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        bail!("Gemini API URL must use http or https");
+    }
+    if endpoint.host_str().is_none() {
+        bail!("Gemini API URL must include a host");
+    }
+
+    {
+        let mut path_segments = endpoint
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("Gemini API URL cannot be used as a base"))?;
+        path_segments.pop_if_empty();
+        path_segments.push("v1beta");
+        path_segments.push("models");
+        path_segments.push(&format!("{model}:generateContent"));
+    }
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    Ok(endpoint)
+}
+
+fn send_gemini_synthesis_request(
+    inputs: &SynthesisInputs,
+    api_key: &str,
+    endpoint: &str,
+) -> Result<String> {
+    let request = build_gemini_generate_content_request(inputs)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30 * 60))
+        .build()
+        .context("failed to create Gemini HTTP client")?;
+    let response = client
+        .post(endpoint)
+        .header("x-goog-api-key", api_key)
+        .json(&request)
+        .send()
+        .context("failed to send request to Gemini generateContent API")?
+        .error_for_status()
+        .context("Gemini generateContent API returned an unsuccessful HTTP status")?;
+
+    let response_body = response
+        .text()
+        .context("failed to read Gemini API response body")?;
+    parse_gemini_generate_content_response(&response_body)
+}
+
+fn parse_gemini_generate_content_response(response_body: &str) -> Result<String> {
+    let response: GeminiGenerateContentResponse = serde_json::from_str(response_body)
+        .context("Gemini generateContent API returned invalid response JSON")?;
+    if let Some(block_reason) = response
+        .prompt_feedback
+        .and_then(|feedback| feedback.block_reason)
+    {
+        bail!("Gemini blocked the synthesis prompt (reason: {block_reason})");
+    }
+    let content = response
+        .candidates
+        .into_iter()
+        .next()
+        .and_then(|candidate| candidate.content)
+        .map(|content| {
+            content
+                .parts
+                .into_iter()
+                .filter(|part| !part.thought)
+                .filter_map(|part| part.text)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    validate_generated_content(content)
+}
+
+fn run_gemini_synthesis(
+    inputs: &SynthesisInputs,
+    api_key: &str,
+    base_url: &str,
+) -> Result<PathBuf> {
+    let endpoint = gemini_generate_content_endpoint(&inputs.model, base_url)?;
+    let content = send_gemini_synthesis_request(inputs, api_key, endpoint.as_str())?;
+    save_article(&inputs.output, content)
+}
+
 fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
     let input = args
         .input
@@ -643,6 +798,7 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
         match provider {
             SynthesisProvider::Ollama => "Ollama",
             SynthesisProvider::Openai => "OpenAI",
+            SynthesisProvider::Gemini => "Gemini",
         },
         inputs.domains.join(", "),
         inputs.source_field.as_deref().unwrap_or("infer"),
@@ -658,6 +814,13 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
                 .context("OPENAI_API_KEY is unavailable for OpenAI synthesis")?,
             OPENAI_RESPONSES_ENDPOINT,
         )?,
+        SynthesisProvider::Gemini => run_gemini_synthesis(
+            &inputs,
+            api_key
+                .as_deref()
+                .context("GEMINI_API_KEY is unavailable for Gemini synthesis")?,
+            GEMINI_API_BASE_URL,
+        )?,
     };
     eprintln!("Saved synthesized article to {}", output_path.display());
     Ok(output_path)
@@ -667,6 +830,7 @@ fn synthesis_api_key(provider: SynthesisProvider) -> Result<Option<String>> {
     let api_key = match provider {
         SynthesisProvider::Ollama => None,
         SynthesisProvider::Openai => std::env::var("OPENAI_API_KEY").ok(),
+        SynthesisProvider::Gemini => std::env::var("GEMINI_API_KEY").ok(),
     };
     validate_provider_credentials(provider, api_key.as_deref()).map(|()| api_key)
 }
@@ -725,10 +889,12 @@ mod tests {
     use std::fs;
 
     use super::{
-        Path, build_ollama_chat_request, build_openai_responses_request, normalize_youtube_url,
-        ollama_chat_endpoint, parse_download_result, parse_ollama_chat_response,
-        parse_openai_responses_response, run_openai_synthesis, run_synthesis,
-        send_synthesis_request, write_atomic, youtube_download_command,
+        Path, build_gemini_generate_content_request, build_ollama_chat_request,
+        build_openai_responses_request, gemini_generate_content_endpoint, normalize_youtube_url,
+        ollama_chat_endpoint, parse_download_result, parse_gemini_generate_content_response,
+        parse_ollama_chat_response, parse_openai_responses_response, run_gemini_synthesis,
+        run_openai_synthesis, run_synthesis, send_synthesis_request, write_atomic,
+        youtube_download_command,
     };
     use crate::synthesis::{Inputs as SynthesisInputs, Provider as SynthesisProvider};
 
@@ -837,6 +1003,57 @@ mod tests {
             )
         });
         (format!("http://{address}/v1/responses"), server)
+    }
+
+    fn mock_gemini_server(
+        status: &'static str,
+        response: &'static str,
+    ) -> (
+        String,
+        std::thread::JoinHandle<(String, String, serde_json::Value)>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+
+            let mut headers = String::new();
+            let mut content_length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push_str(&header);
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+            (
+                request_line,
+                headers,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        });
+        (format!("http://{address}"), server)
     }
 
     #[test]
@@ -1031,6 +1248,135 @@ mod tests {
     }
 
     #[test]
+    fn builds_gemini_request_with_system_instruction_and_user_content() {
+        let inputs = synthesis_inputs();
+        let request = build_gemini_generate_content_request(&inputs).unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(
+            serialized["systemInstruction"]["parts"][0]["text"],
+            "Follow these synthesis instructions."
+        );
+        assert!(
+            serialized["contents"][0]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Target Domains: Thermodynamics")
+        );
+        assert!(
+            serialized["contents"][0]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#""A source text.\nWith a second line.""#)
+        );
+    }
+
+    #[test]
+    fn builds_gemini_endpoint_and_rejects_invalid_urls() {
+        assert_eq!(
+            gemini_generate_content_endpoint("gemini-2.0-flash", "https://example.test/")
+                .unwrap()
+                .as_str(),
+            "https://example.test/v1beta/models/gemini-2.0-flash:generateContent"
+        );
+        assert!(gemini_generate_content_endpoint("model", "file:///tmp/gemini").is_err());
+        assert!(
+            gemini_generate_content_endpoint("models/gemini-flash", "https://example.test")
+                .unwrap()
+                .path()
+                .contains("models%2Fgemini-flash")
+        );
+    }
+
+    #[test]
+    fn parses_gemini_text_and_rejects_malformed_empty_or_blocked_responses() {
+        let response = parse_gemini_generate_content_response(
+            r##"{"candidates":[{"content":{"parts":[{"text":"# Article"},{"text":"\nText."}]}}]}"##,
+        )
+        .unwrap();
+        assert_eq!(response, "# Article\nText.");
+
+        let response = parse_gemini_generate_content_response(
+            r#"{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"visible"}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(response, "visible");
+
+        assert!(parse_gemini_generate_content_response("not json").is_err());
+        assert!(parse_gemini_generate_content_response(r#"{"candidates":[]}"#).is_err());
+        let blocked = parse_gemini_generate_content_response(
+            r#"{"candidates":[],"promptFeedback":{"blockReason":"SAFETY"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(blocked.contains("SAFETY"));
+    }
+
+    #[test]
+    fn sends_gemini_request_with_api_key_header_and_saves_generated_article() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("articles/source.md");
+        let (base_url, server) = mock_gemini_server(
+            "200 OK",
+            r##"{"candidates":[{"content":{"parts":[{"text":"# Gemini Synthesis\n\nGenerated article."}]}}]}"##,
+        );
+        let mut inputs = synthesis_inputs();
+        inputs.model = "gemini-2.0-flash".to_owned();
+        inputs.output = output.clone();
+
+        let saved_path = run_gemini_synthesis(&inputs, "local-test-key", &base_url).unwrap();
+        let (request_line, headers, request_body) = server.join().unwrap();
+
+        assert!(
+            request_line.starts_with("POST /v1beta/models/gemini-2.0-flash:generateContent HTTP/")
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|header| header.eq_ignore_ascii_case("x-goog-api-key: local-test-key"))
+        );
+        assert!(!request_body.to_string().contains("local-test-key"));
+        assert_eq!(
+            request_body["systemInstruction"]["parts"][0]["text"],
+            "Follow these synthesis instructions."
+        );
+        assert_eq!(saved_path, output);
+        assert_eq!(
+            fs::read_to_string(saved_path).unwrap(),
+            "# Gemini Synthesis\n\nGenerated article.\n"
+        );
+    }
+
+    #[test]
+    fn does_not_save_gemini_output_for_http_or_response_errors() {
+        let failures = [
+            ("200 OK", "not json", "malformed response"),
+            ("200 OK", r#"{"candidates":[]}"#, "empty response"),
+            (
+                "403 Forbidden",
+                r#"{"error":{"message":"unavailable"}}"#,
+                "http error",
+            ),
+        ];
+
+        for (status, response, case) in failures {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("articles/source.md");
+            let (base_url, server) = mock_gemini_server(status, response);
+            let mut inputs = synthesis_inputs();
+            inputs.model = "gemini-2.0-flash".to_owned();
+            inputs.output = output.clone();
+
+            assert!(
+                run_gemini_synthesis(&inputs, "local-test-key", &base_url).is_err(),
+                "{case}"
+            );
+            let _ = server.join().unwrap();
+            assert!(!output.exists(), "{case}");
+        }
+    }
+
+    #[test]
     fn saves_generated_markdown_atomically_after_successful_response() {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("articles/source.md");
@@ -1123,6 +1469,23 @@ mod tests {
         assert_eq!(openai.provider, SynthesisProvider::Openai);
         assert_eq!(openai.model.as_deref(), Some("gpt-model"));
 
+        let gemini = super::Args::try_parse_from([
+            "video-to-text",
+            "synthesize",
+            "--transcript",
+            "texts/example.txt",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-model",
+        ])
+        .unwrap();
+        let Some(super::Commands::Synthesize(gemini)) = gemini.command else {
+            panic!("expected synthesize subcommand");
+        };
+        assert_eq!(gemini.provider, SynthesisProvider::Gemini);
+        assert_eq!(gemini.model.as_deref(), Some("gemini-model"));
+
         let defaults = super::Args::try_parse_from([
             "video-to-text",
             "synthesize",
@@ -1212,6 +1575,23 @@ mod tests {
         );
         assert_eq!(defaults.provider, SynthesisProvider::Ollama);
         assert_eq!(defaults.synthesis_model, None);
+
+        let gemini = super::Args::try_parse_from([
+            "video-to-text",
+            "pipeline",
+            "--input",
+            "video.mp4",
+            "--provider",
+            "gemini",
+            "--synthesis-model",
+            "gemini-model",
+        ])
+        .unwrap();
+        let Some(super::Commands::Pipeline(gemini)) = gemini.command else {
+            panic!("expected pipeline subcommand");
+        };
+        assert_eq!(gemini.provider, SynthesisProvider::Gemini);
+        assert_eq!(gemini.synthesis_model.as_deref(), Some("gemini-model"));
     }
 
     #[test]

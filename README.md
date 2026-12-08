@@ -2,10 +2,11 @@
 
 A local-first Rust application for extracting audio from media and transcribing
 Mandarin speech with Qwen3-ASR, and synthesizing bilingual articles from
-transcripts with either a locally served Ollama model or the OpenAI API.
+transcripts with a locally served Ollama model, the OpenAI API, or Google
+Gemini.
 Qwen3-ASR runs through the Python `qwen-asr` package; the Rust CLI orchestrates
-that Python component. Transcription remains local; OpenAI is only an optional
-synthesis provider.
+that Python component. Transcription remains local; OpenAI and Gemini are
+optional synthesis providers.
 
 ## Prerequisites
 
@@ -18,6 +19,8 @@ synthesis provider.
   [Synthesize a transcript](#synthesize-a-transcript))
 - An OpenAI API key (only if using OpenAI synthesis; see [Use OpenAI for
   synthesis](#use-openai-for-synthesis))
+- A Gemini API key (only if using Gemini synthesis; see [Use Gemini for
+  synthesis](#use-gemini-for-synthesis))
 
 Install FFmpeg on macOS:
 
@@ -231,6 +234,57 @@ default, and OpenAI requires an explicit model. Run
 `cargo run -- synthesize --help` or `cargo run -- pipeline --help` for the
 complete provider-specific options.
 
+### Use Gemini for synthesis
+
+Gemini is another optional synthesis provider; transcription continues to run
+locally with Qwen3-ASR. When selected, the app sends the transcript and
+synthesis prompt to Google's Gemini API. API access is subject to your Google
+AI Studio project's quotas and billing. Do not select Gemini for transcripts
+or prompts that you are not permitted or comfortable sending to Google.
+
+Create a Gemini API key in
+[Google AI Studio](https://aistudio.google.com/apikey), then enter it at a
+hidden prompt in macOS Terminal (zsh) and export it for the current session:
+
+```zsh
+read -s "GEMINI_API_KEY?Gemini API key: "
+echo
+export GEMINI_API_KEY
+```
+
+The key is only available in this terminal session and is not written to a
+file by these commands. Avoid placing it in source control, command-line
+arguments, or committed configuration. The CLI reads it from the environment
+and does not log or persist it. Close the terminal or run `unset GEMINI_API_KEY`
+when finished.
+
+Gemini provide free API access to some models:
+
+- `gemini-flash-lite-latest` is most accessible but not most powerful
+- `gemini-4-hydrogen` is most powerful among free models but busy
+
+Synthesize a transcript directly by selecting Gemini and supplying a model
+available to your Google AI Studio project:
+
+```bash
+cargo run -- synthesize \
+  --provider gemini \
+  --model "gemini-flash-lite-latest" \
+  --transcript texts/xyYYd0RoANI.txt
+```
+
+To use Gemini after local transcription in one command:
+
+```bash
+cargo run -- pipeline \
+  --input "https://youtu.be/ZJ5ENlkrFys" \
+  --provider gemini \
+  --synthesis-model "your-gemini-model"
+```
+
+The Gemini API key is sent in an HTTP header, not included in the request URL.
+Gemini requires an explicit model; Ollama remains the default provider.
+
 ## Current status
 
 - `scripts/downloader.py` downloads audio-only WebM from supported YouTube
@@ -241,4 +295,4 @@ complete provider-specific options.
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
 - The Rust CLI accepts local media and supported YouTube URLs and writes JSON
   and plain-text transcripts; its `pipeline` command can continue from the
-  transcript to a bilingual Markdown article using either Ollama or OpenAI.
+  transcript to a bilingual Markdown article using Ollama, OpenAI, or Gemini.

@@ -13,6 +13,7 @@ pub enum Provider {
     #[default]
     Ollama,
     Openai,
+    Gemini,
 }
 
 #[derive(Debug)]
@@ -96,20 +97,30 @@ pub fn resolve_model(
         Some(model) if !model.trim().is_empty() => Ok(model.trim().to_owned()),
         Some(_) => bail!("synthesis model must not be empty"),
         None if provider == Provider::Ollama => Ok(default_ollama_model.to_owned()),
-        None => bail!("--model is required when using the OpenAI provider"),
+        None => bail!("--model is required when using the {provider} provider"),
     }
 }
 
-pub fn validate_provider_credentials(
-    provider: Provider,
-    openai_api_key: Option<&str>,
-) -> Result<()> {
-    if provider == Provider::Openai
-        && openai_api_key.is_none_or(|api_key| api_key.trim().is_empty())
-    {
-        bail!("OPENAI_API_KEY must be set and non-empty when using the OpenAI provider");
+pub fn validate_provider_credentials(provider: Provider, api_key: Option<&str>) -> Result<()> {
+    let variable_name = match provider {
+        Provider::Ollama => return Ok(()),
+        Provider::Openai => "OPENAI_API_KEY",
+        Provider::Gemini => "GEMINI_API_KEY",
+    };
+    if api_key.is_none_or(|api_key| api_key.trim().is_empty()) {
+        bail!("{variable_name} must be set and non-empty when using the {provider} provider");
     }
     Ok(())
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Provider::Ollama => "Ollama",
+            Provider::Openai => "OpenAI",
+            Provider::Gemini => "Gemini",
+        })
+    }
 }
 
 pub fn build_prompt(inputs: &Inputs) -> Result<GenerationPrompt> {
@@ -329,16 +340,29 @@ mod tests {
             resolve_model(Provider::Openai, Some("model-x".to_owned()), "gemma4:31b").unwrap(),
             "model-x"
         );
+        assert_eq!(
+            resolve_model(
+                Provider::Gemini,
+                Some("gemini-model".to_owned()),
+                "gemma4:31b"
+            )
+            .unwrap(),
+            "gemini-model"
+        );
         assert!(resolve_model(Provider::Openai, None, "gemma4:31b").is_err());
+        assert!(resolve_model(Provider::Gemini, None, "gemma4:31b").is_err());
         assert!(resolve_model(Provider::Ollama, Some(" ".to_owned()), "gemma4:31b").is_err());
     }
 
     #[test]
-    fn requires_openai_key_only_for_openai_provider() {
+    fn requires_keys_for_cloud_providers_only() {
         assert!(validate_provider_credentials(Provider::Ollama, None).is_ok());
         assert!(validate_provider_credentials(Provider::Openai, None).is_err());
         assert!(validate_provider_credentials(Provider::Openai, Some(" ")).is_err());
         assert!(validate_provider_credentials(Provider::Openai, Some("secret")).is_ok());
+        assert!(validate_provider_credentials(Provider::Gemini, None).is_err());
+        assert!(validate_provider_credentials(Provider::Gemini, Some(" ")).is_err());
+        assert!(validate_provider_credentials(Provider::Gemini, Some("secret")).is_ok());
     }
 
     #[test]
