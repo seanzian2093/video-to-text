@@ -146,20 +146,20 @@ To synthesize an existing transcript directly, run:
 ```bash
 cargo run -- synthesize \
   --transcript texts/ZJ5ENlkrFys.txt \
-  --domains "Actuarial Science" "Physics" \
+  --domains "Actuarial Science" "Data Science" \
   --source-field "Psychology" \
   --model gemma4:31b
 ```
 
 The CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
 `articles/<transcript-stem>.md` output path, the `Actuarial Science` and
-`Physics` Target Domains, the `Psychology` Source Field, the `gemma4:31b`
+`Data Science` Target Domains, the `Psychology` Source Field, the `gemma4:31b`
 model, and the local Ollama endpoint `http://127.0.0.1:11434`. For example,
 the command above saves the article to `articles/ZJ5ENlkrFys.md`. Override
 these values with
 `--prompt`, `--output`, `--domains`, `--source-field`, `--model`, or
 `--ollama-url`. Pass multiple domains as space-separated values or a
-comma-separated list, for example `--domains "Actuarial Science" "Physics"`.
+comma-separated list, for example `--domains "Actuarial Science" "Data Science"`.
 The same `--domains` option is available to the `pipeline` command. Synthesis
 does not require the Python ASR environment or FFmpeg.
 

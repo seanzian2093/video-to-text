@@ -646,7 +646,7 @@ fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
 fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     let inputs = validate_synthesis_inputs(args)?;
     eprintln!(
-        "Sending synthesis request to Ollama (domains: {}; source field: {}; model: {}; output: {}).",
+        "Sending synthesis request to Ollama (\n\tdomains: {};\n \tsource field: {};\n \tmodel: {};\n \toutput: {}\n).",
         inputs.domains.join(", "),
         inputs.source_field.as_deref().unwrap_or("infer"),
         inputs.model,
@@ -808,14 +808,14 @@ mod tests {
     #[test]
     fn includes_all_requested_domains_in_order() {
         let mut inputs = synthesis_inputs("http://127.0.0.1:11434".to_owned());
-        inputs.domains = vec!["Actuarial Science".to_owned(), "Physics".to_owned()];
+        inputs.domains = vec!["Actuarial Science".to_owned(), "Data Science".to_owned()];
 
         let request = build_ollama_chat_request(&inputs).unwrap();
 
         assert!(
             request.messages[1]
                 .content
-                .contains("Target Domains: Actuarial Science; Physics")
+                .contains("Target Domains: Actuarial Science; Data Science")
         );
     }
 
@@ -911,7 +911,7 @@ mod tests {
             "texts/example.txt",
             "--domains",
             "Actuarial Science",
-            "Physics",
+            "Data Science",
             "--model",
             "qwen3:8b",
         ])
@@ -933,7 +933,7 @@ mod tests {
         };
         assert_eq!(
             defaults.domains,
-            vec!["Actuarial Science".to_owned(), "Physics".to_owned()]
+            vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
         );
 
         let comma_separated = super::Args::try_parse_from([
@@ -942,7 +942,7 @@ mod tests {
             "--transcript",
             "texts/example.txt",
             "--domains",
-            "Actuarial Science,Physics",
+            "Actuarial Science,Data Science",
         ])
         .unwrap();
         let Some(super::Commands::Synthesize(comma_separated)) = comma_separated.command else {
@@ -950,7 +950,7 @@ mod tests {
         };
         assert_eq!(
             comma_separated.domains,
-            vec!["Actuarial Science", "Physics"]
+            vec!["Actuarial Science", "Data Science"]
         );
 
         let transcription =
@@ -977,7 +977,7 @@ mod tests {
             "gemma4:31b",
             "--domains",
             "Actuarial Science",
-            "Physics",
+            "Data Science",
         ])
         .unwrap();
 
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(pipeline.synthesis_model, "gemma4:31b");
         assert_eq!(
             pipeline.domains,
-            vec!["Actuarial Science".to_owned(), "Physics".to_owned()]
+            vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
         );
         assert_eq!(pipeline.source_field.as_deref(), Some("Psychology"));
 
@@ -1001,7 +1001,7 @@ mod tests {
         };
         assert_eq!(
             defaults.domains,
-            vec!["Actuarial Science".to_owned(), "Physics".to_owned()]
+            vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
         );
     }
 
