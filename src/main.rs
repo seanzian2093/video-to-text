@@ -31,7 +31,7 @@ use synthesis::{
 use transcriber::{Transcriber, qwen::QwenTranscriber};
 
 #[derive(Debug, Parser)]
-#[command(about = "Transcribe media or synthesize transcripts with Ollama or OpenAI")]
+#[command(about = "Transcribe media locally or synthesize transcripts with Ollama or OpenAI")]
 struct Args {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -120,7 +120,7 @@ struct PipelineArgs {
     )]
     domains: Vec<String>,
 
-    /// Synthesis provider
+    /// Provider for synthesis; transcription always uses local Qwen3-ASR
     #[arg(long, value_enum, default_value = "ollama")]
     provider: SynthesisProvider,
 
@@ -162,7 +162,7 @@ struct SynthesizeArgs {
     )]
     domains: Vec<String>,
 
-    /// Synthesis provider
+    /// Provider for synthesis
     #[arg(long, value_enum, default_value = "ollama")]
     provider: SynthesisProvider,
 

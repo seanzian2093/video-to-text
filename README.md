@@ -2,8 +2,10 @@
 
 A local-first Rust application for extracting audio from media and transcribing
 Mandarin speech with Qwen3-ASR, and synthesizing bilingual articles from
-transcripts with a locally served Ollama model. Qwen3-ASR runs through the
-Python `qwen-asr` package; the Rust CLI orchestrates that Python component.
+transcripts with either a locally served Ollama model or the OpenAI API.
+Qwen3-ASR runs through the Python `qwen-asr` package; the Rust CLI orchestrates
+that Python component. Transcription remains local; OpenAI is only an optional
+synthesis provider.
 
 ## Prerequisites
 
@@ -12,8 +14,10 @@ Python `qwen-asr` package; the Rust CLI orchestrates that Python component.
 - FFmpeg, including `ffprobe`
 - An Apple Silicon Mac with PyTorch MPS support (required for transcription)
 - Qwen3-ASR model weights in `models/Qwen3-ASR-1.7B/`
-- Ollama (required only for local-LLM synthesis; see [Synthesize a transcript
-  locally](#synthesize-a-transcript-locally))
+- Ollama (only if using local-LLM synthesis; see
+  [Synthesize a transcript](#synthesize-a-transcript))
+- An OpenAI API key (only if using OpenAI synthesis; see [Use OpenAI for
+  synthesis](#use-openai-for-synthesis))
 
 Install FFmpeg on macOS:
 
@@ -108,10 +112,11 @@ The CLI defaults to `python`, the local Qwen3-ASR model, and Chinese. Override
 these with `--python`, `--model`, or `--language`; use `--output-dir` to change
 the transcript directory. Run `cargo run -- --help` for all options.
 
-## Synthesize a transcript locally
+## Synthesize a transcript
 
-Install Ollama and make sure its local service is running. If it is not already
-running through the Ollama app, start it in a terminal:
+The default provider is Ollama. To use it, install Ollama and make sure its
+local service is running. If it is not already running through the Ollama app,
+start it in a terminal:
 
 ```bash
 ollama serve
@@ -135,11 +140,12 @@ cargo run -- pipeline --input "https://youtu.be/ZJ5ENlkrFys"
 ```
 
 The pipeline downloads the audio, writes the transcript files under `texts/`,
-then sends the generated `.txt` transcript to Ollama and saves the article
-under `articles/`. It uses the Qwen3-ASR defaults for transcription and the
-synthesis defaults described below. Override the ASR model with
-`--asr-model`; override the Ollama model with `--synthesis-model`. You can also
-use `--output-dir` for transcript files and `--output` for the article path.
+then sends the generated `.txt` transcript to the selected synthesis provider
+(Ollama by default) and saves the article under `articles/`. It uses the
+Qwen3-ASR defaults for transcription and the synthesis defaults described
+below. Override the ASR model with `--asr-model`; override the Ollama model
+with `--synthesis-model`. You can also use `--output-dir` for transcript files
+and `--output` for the article path.
 
 To synthesize an existing transcript directly, run:
 
@@ -151,7 +157,7 @@ cargo run -- synthesize \
   --model gemma4:31b
 ```
 
-The CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
+The synthesis CLI defaults to the `prompts/synthesis_prompt.md` instructions, the
 `articles/<transcript-stem>.md` output path, the `Actuarial Science` and
 `Data Science` Target Domains, the `Psychology` Source Field, the `gemma4:31b`
 model, and the local Ollama endpoint `http://127.0.0.1:11434`. For example,
@@ -163,11 +169,67 @@ comma-separated list, for example `--domains "Actuarial Science" "Data Science"`
 The same `--domains` option is available to the `pipeline` command. Synthesis
 does not require the Python ASR environment or FFmpeg.
 
-By default, the transcript and prompt are sent to the Ollama service on the
-same machine; no cloud LLM API is used. If you override `--ollama-url`, the
-request is sent to that endpoint instead. The `prompts/` and `articles/`
+With Ollama, the transcript and prompt are sent to the configured Ollama
+endpoint (the default is the local machine). If you override `--ollama-url`,
+the request is sent to that endpoint instead. The `prompts/` and `articles/`
 directories are ignored by Git, keeping prompt files and generated articles
 local unless you explicitly change that configuration.
+
+### Use OpenAI for synthesis
+
+OpenAI is an alternative synthesis provider; it does not replace or participate
+in transcription. When selected, the app sends the transcript and synthesis
+prompt to the OpenAI Responses API. This uses your OpenAI API account and may
+incur usage charges. Do not select this provider for transcripts or prompts
+that you are not permitted or comfortable sending to that service. In the
+`pipeline` command, media is still transcribed locally with Qwen3-ASR; the
+resulting transcript is then sent to OpenAI for synthesis.
+
+Store the API key in an OS secret manager such as macOS Keychain, and use a
+trusted secret manager or launcher to inject it into the process environment
+as `OPENAI_API_KEY`. The CLI reads the key from that environment variable; it
+does not accept an API key argument or write the key to disk. Avoid putting the
+key in source control, a command-line argument, or a committed configuration
+file.
+
+For an interactive prompt each time you open a terminal, the included helper
+script reads the key without echoing it and exports it into the current shell.
+From the repository root in macOS Terminal (zsh), source it:
+
+```zsh
+source ./scripts/load_openai_key.sh
+```
+
+Use `source` rather than running the script as `./scripts/load_openai_key.sh`:
+the script must run in the current shell for its exported variable to be
+available to `cargo run`. The script contains no key; the key remains in that
+terminal session's environment and is removed when you close the terminal.
+Source the script again in a new terminal session.
+
+With the key available in the process environment, synthesize an existing
+transcript by selecting OpenAI and supplying an OpenAI model:
+
+```bash
+cargo run -- synthesize \
+  --provider openai \
+  --model "your-openai-model" \
+  --transcript texts/ZJ5ENlkrFys.txt
+```
+
+To use OpenAI after local transcription in one command, set the synthesis
+provider and its model on the pipeline:
+
+```bash
+cargo run -- pipeline \
+  --input "https://youtu.be/ZJ5ENlkrFys" \
+  --provider openai \
+  --synthesis-model "your-openai-model"
+```
+
+`--ollama-url` is only used with the Ollama provider. Ollama remains the
+default, and OpenAI requires an explicit model. Run
+`cargo run -- synthesize --help` or `cargo run -- pipeline --help` for the
+complete provider-specific options.
 
 ## Current status
 
@@ -179,4 +241,4 @@ local unless you explicitly change that configuration.
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
 - The Rust CLI accepts local media and supported YouTube URLs and writes JSON
   and plain-text transcripts; its `pipeline` command can continue from the
-  transcript to a bilingual Markdown article using a local Ollama model.
+  transcript to a bilingual Markdown article using either Ollama or OpenAI.
