@@ -73,6 +73,19 @@ To test Qwen inference on Apple MPS with a short WAV, run:
 python scripts/test_mps.py
 ```
 
+To transcribe an MP3 into a text file with a timestamp at the start of each
+minute, run:
+
+```bash
+python scripts/transcribe_mp3.py path/to/audio.mp3
+```
+
+The script requires `ffmpeg`, uses the local `models/Qwen3-ASR-1.7B` model by
+default, and saves `path/to/audio.txt`. Use `--language Chinese` (or another
+supported language) to specify the speech language, `--model` to select a
+different model, or `--output` to choose another output path. Transcription
+runs locally on Apple MPS.
+
 By default this uses `waves/ZJ5ENlkrFys_120s.wav` and the local 1.7B model.
 Override them with `--audio` and `--model`. It runs with `float16` and batch
 size 1, then reports load time, transcription time, real-time factor, device,
