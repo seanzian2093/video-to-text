@@ -42,6 +42,12 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
+## Local Models
+
+```bash
+hf download Qwen/Qwen3-ASR-1.7B --local-dir ./models/Qwen3-ASR-1.7B
+```
+
 Downloaded model weights and media files are not tracked by Git.
 
 ## Transcribe an audio file directly with Python
@@ -79,6 +85,16 @@ minute, run:
 ```bash
 python scripts/transcribe_mp3.py path/to/audio.mp3
 ```
+
+Pass a folder to transcribe each `.mp3` file in that folder sequentially:
+
+```bash
+python scripts/transcribe_mp3.py path/to/audio-folder
+```
+
+By default, each transcript is saved alongside its MP3. Use `--output` with a
+folder argument to save all transcripts to a different directory.
+Progress is printed to stderr with the current file and segment counts.
 
 The script requires `ffmpeg`, uses the local `models/Qwen3-ASR-1.7B` model by
 default, and saves `path/to/audio.txt`. Use `--language Chinese` (or another
@@ -130,16 +146,19 @@ the transcript directory. Run `cargo run -- --help` for all options.
 
 ## Synthesize a transcript
 
-The default provider is Ollama. To use it, install Ollama and make sure its
-local service is running. If it is not already running through the Ollama app,
-start it in a terminal:
+Both `synthesize` and `pipeline` default to Gemini with the
+`gemini-4-hydrogen` model. Set `GEMINI_API_KEY` before running them; see
+[Use Gemini for synthesis](#use-gemini-for-synthesis) for setup. OpenAI still
+requires an explicit model. To use Ollama instead, install it and make sure
+its local service is running. If it is not already running through the Ollama
+app, start it in a terminal:
 
 ```bash
 ollama serve
 ```
 
-Pull the default synthesis model, or choose another chat-capable Ollama model
-and pull its tag:
+Pull the Ollama model, or choose another chat-capable Ollama model and pull
+its tag:
 
 ```bash
 ollama pull gemma4:31b
@@ -148,23 +167,31 @@ ollama pull <model>
 ollama list
 ```
 
-To download, transcribe, and synthesize a YouTube video in one command, run
-this from the repository root:
+To transcribe and synthesize an existing local audio or video file, run this
+from the repository root:
+
+```bash
+cargo run -- pipeline --input "audios/ZJ5ENlkrFys.webm"
+```
+
+The pipeline also accepts an authorized YouTube URL and downloads its audio
+before transcription:
 
 ```bash
 cargo run -- pipeline --input "https://youtu.be/ZJ5ENlkrFys"
 ```
 
-The pipeline downloads the audio, writes the transcript files under `texts/`,
-then sends the generated `.txt` transcript to the selected synthesis provider
-(Ollama by default) and saves the article under
+For a local file, the pipeline uses it directly; for a YouTube URL, it first
+downloads the audio. It then writes the transcript files under `texts/` and
+sends the generated `.txt` transcript to the selected synthesis provider
+(Gemini by default), saving the article under
 `articles/<audio-id>/<audio-id>-<model>.md`. It uses the input audio's ID
 (filename stem) for the folder name and the selected synthesis model in the
 filename. The pipeline uses the Qwen3-ASR defaults for
 transcription and the synthesis defaults described below. Override the ASR
-model with `--asr-model`; override the Ollama model with `--synthesis-model`.
-You can also use `--output-dir` for transcript files and `--output` for the
-article path.
+model with `--asr-model`; use `--provider` and `--synthesis-model` to change
+the synthesis provider or model. You can also use `--output-dir` for transcript
+files and `--output` for the article path.
 
 To synthesize an existing transcript directly, run:
 
@@ -172,28 +199,28 @@ To synthesize an existing transcript directly, run:
 cargo run -- synthesize \
   --transcript texts/ZJ5ENlkrFys.txt \
   --domains "Actuarial Science" "Data Science" \
-  --source-field "Psychology" \
-  --model gemma4:31b
+  --source-field "Psychology"
 ```
 
 The synthesis CLI defaults to the `prompts/synthesis_prompt.md` instructions,
 the `articles/<transcript-stem>/<transcript-stem>-<model>.md` output path, the
 `Actuarial Science` and `Data Science` Target Domains, the `Psychology` Source
-Field, the `gemma4:31b` model, and the local Ollama endpoint
-`http://127.0.0.1:11434`. For example,
-the command above saves the article to
-`articles/ZJ5ENlkrFys/ZJ5ENlkrFys-gemma4:31b.md`. The transcript stem is used as
-the audio ID. Model-name path separators are replaced with hyphens in the
-filename. Override these values with
+Field, and the Gemini `gemini-4-hydrogen` model. For example, the command above
+saves the article to
+`articles/ZJ5ENlkrFys/ZJ5ENlkrFys-gemini-4-hydrogen.md`. The transcript stem is
+used as the audio ID. Model-name path separators are replaced with hyphens in
+the filename. Override these values with
 `--prompt`, `--output`, `--domains`, `--source-field`, `--model`, or
-`--ollama-url`. Pass multiple domains as space-separated values or a
-comma-separated list, for example `--domains "Actuarial Science" "Data Science"`.
-The same `--domains` option is available to the `pipeline` command. Synthesis
-does not require the Python ASR environment or FFmpeg.
+`--ollama-url` (when using Ollama). Pass multiple domains as space-separated
+values or a comma-separated list, for example
+`--domains "Actuarial Science" "Data Science"`. The same `--domains` option is
+available to the `pipeline` command. Synthesis does not require the Python ASR
+environment or FFmpeg.
 
-With Ollama, the transcript and prompt are sent to the configured Ollama
-endpoint (the default is the local machine). If you override `--ollama-url`,
-the request is sent to that endpoint instead. The `prompts/` and `articles/`
+When using Ollama, the transcript and prompt are sent to the configured Ollama
+endpoint (the default is the local machine). Select it with
+`--provider ollama --model gemma4:31b`; if you override `--ollama-url`, the
+request is sent to that endpoint instead. The `prompts/` and `articles/`
 directories are ignored by Git, keeping prompt files and generated articles
 local unless you explicitly change that configuration.
 
@@ -307,17 +334,17 @@ cargo run -- synthesize \
   --transcript texts/xyYYd0RoANI.txt
 ```
 
-To use Gemini after local transcription in one command:
+Gemini is the default provider and model for both commands. To use it after
+local transcription in one command:
 
 ```bash
 cargo run -- pipeline \
-  --input "https://youtu.be/ZJ5ENlkrFys" \
-  --provider gemini \
-  --synthesis-model "your-gemini-model"
+  --input "https://youtu.be/ZJ5ENlkrFys"
 ```
 
 The Gemini API key is sent in an HTTP header, not included in the request URL.
-Gemini requires an explicit model; Ollama remains the default provider.
+Override the default model with `--model` for `synthesize` or
+`--synthesis-model` for `pipeline`.
 
 ## Current status
 

@@ -16,7 +16,6 @@ const DEFAULT_SYNTHESIS_PROMPT: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/prompts/synthesis_prompt.md");
 const DEFAULT_SYNTHESIS_DOMAINS: [&str; 2] = ["Actuarial Science", "Data Science"];
 const DEFAULT_SOURCE_FIELD: &str = "Psychology";
-const DEFAULT_SYNTHESIS_MODEL: &str = "gemma4:31b";
 const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
@@ -124,14 +123,14 @@ struct PipelineArgs {
     domains: Vec<String>,
 
     /// Provider for synthesis; transcription always uses local Qwen3-ASR
-    #[arg(long, value_enum, default_value = "ollama")]
+    #[arg(long, value_enum, default_value = "gemini")]
     provider: SynthesisProvider,
 
     /// Source discipline used by the synthesis prompt
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to Ollama's model; required for OpenAI and Gemini)
+    /// Synthesis model (defaults to the provider's default; required for OpenAI)
     #[arg(long)]
     synthesis_model: Option<String>,
 
@@ -166,14 +165,14 @@ struct SynthesizeArgs {
     domains: Vec<String>,
 
     /// Provider for synthesis
-    #[arg(long, value_enum, default_value = "ollama")]
+    #[arg(long, value_enum, default_value = "gemini")]
     provider: SynthesisProvider,
 
     /// Source discipline used by the synthesis prompt
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to Ollama's model; required for OpenAI and Gemini)
+    /// Synthesis model (defaults to the provider's default; required for OpenAI)
     #[arg(long)]
     model: Option<String>,
 
@@ -779,7 +778,7 @@ fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
 fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     let provider = args.provider;
     let ollama_url = args.ollama_url;
-    let model = resolve_model(provider, args.model, DEFAULT_SYNTHESIS_MODEL)?;
+    let model = resolve_model(provider, args.model)?;
     let api_key = synthesis_api_key(provider)?;
     let inputs = load_inputs(
         &args.transcript,
@@ -789,7 +788,6 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
             domains: args.domains,
             source_field: args.source_field,
             model: Some(model),
-            default_ollama_model: DEFAULT_SYNTHESIS_MODEL.to_owned(),
             output: args.output,
         },
     )?;
@@ -836,8 +834,7 @@ fn synthesis_api_key(provider: SynthesisProvider) -> Result<Option<String>> {
 }
 
 fn run_pipeline(args: PipelineArgs) -> Result<()> {
-    let synthesis_model =
-        resolve_model(args.provider, args.synthesis_model, DEFAULT_SYNTHESIS_MODEL)?;
+    let synthesis_model = resolve_model(args.provider, args.synthesis_model)?;
     let _ = synthesis_api_key(args.provider)?;
 
     let transcription_args = TranscriptionArgs {
@@ -1496,7 +1493,7 @@ mod tests {
         let Some(super::Commands::Synthesize(defaults)) = defaults.command else {
             panic!("expected synthesize subcommand");
         };
-        assert_eq!(defaults.provider, SynthesisProvider::Ollama);
+        assert_eq!(defaults.provider, SynthesisProvider::Gemini);
         assert_eq!(defaults.model, None);
         assert_eq!(
             defaults.domains,
@@ -1573,7 +1570,7 @@ mod tests {
             defaults.domains,
             vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
         );
-        assert_eq!(defaults.provider, SynthesisProvider::Ollama);
+        assert_eq!(defaults.provider, SynthesisProvider::Gemini);
         assert_eq!(defaults.synthesis_model, None);
 
         let gemini = super::Args::try_parse_from([

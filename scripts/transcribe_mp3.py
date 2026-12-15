@@ -3,12 +3,23 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Protocol
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = PROJECT_ROOT / "models" / "Qwen3-ASR-1.7B"
 SEGMENT_SECONDS = 60
 SAMPLE_RATE = 16000
 MAX_NEW_TOKENS = 4096
+
+
+class TranscriptionResult(Protocol):
+    text: str
+
+
+class TranscriptionModel(Protocol):
+    def transcribe(
+        self, *, audio: str, language: str | None
+    ) -> list[TranscriptionResult]: ...
 
 
 def parse_args() -> argparse.Namespace:
@@ -19,7 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        help="Output text path (defaults to the MP3 path with a .txt extension)",
+        help="Output text path, or output directory when audio is a folder",
     )
     parser.add_argument(
         "--model",
@@ -33,15 +44,29 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
     args.audio = args.audio.expanduser().resolve()
-    if not args.audio.is_file():
-        parser.error(f"audio file does not exist: {args.audio}")
-    if args.audio.suffix.lower() != ".mp3":
-        parser.error("audio file must have an .mp3 extension")
-    args.output = (
-        args.output.expanduser().resolve()
-        if args.output
-        else args.audio.with_suffix(".txt")
-    )
+    if args.audio.is_dir():
+        args.audio_files = sorted(
+            (
+                path
+                for path in args.audio.iterdir()
+                if path.is_file() and path.suffix.lower() == ".mp3"
+            ),
+            key=lambda path: path.name.casefold(),
+        )
+        if not args.audio_files:
+            parser.error(f"no MP3 files found in folder: {args.audio}")
+        args.output = args.output.expanduser().resolve() if args.output else None
+    elif args.audio.is_file():
+        if args.audio.suffix.lower() != ".mp3":
+            parser.error("audio file must have an .mp3 extension")
+        args.audio_files = [args.audio]
+        args.output = (
+            args.output.expanduser().resolve()
+            if args.output
+            else args.audio.with_suffix(".txt")
+        )
+    else:
+        parser.error(f"audio file or folder does not exist: {args.audio}")
     return args
 
 
@@ -84,42 +109,76 @@ def split_audio(audio_path: Path, output_dir: Path) -> list[Path]:
     return segments
 
 
-def main() -> int:
-    args = parse_args()
+def transcribe_audio(
+    audio_path: Path,
+    output_path: Path,
+    model: TranscriptionModel,
+    language: str | None,
+    file_index: int,
+    file_count: int,
+) -> None:
     with tempfile.TemporaryDirectory(prefix="mp3-transcription-") as temp_dir:
-        segments = split_audio(args.audio, Path(temp_dir))
-
-        import torch
-        from qwen_asr import Qwen3ASRModel
-
-        if not torch.backends.mps.is_available():
-            raise RuntimeError(
-                "Apple MPS is unavailable; this transcriber requires an "
-                "MPS-enabled PyTorch environment."
-            )
-
-        print(f"Loading model on MPS with float16: {args.model}", file=sys.stderr)
-        model = Qwen3ASRModel.from_pretrained(
-            args.model,
-            dtype=torch.float16,
-            device_map="mps",
-            max_new_tokens=MAX_NEW_TOKENS,
-            max_inference_batch_size=1,
-        )
-
+        segments = split_audio(audio_path, Path(temp_dir))
         transcript_lines = []
-        language = None if args.language.lower() == "auto" else args.language
         for index, segment in enumerate(segments):
             timestamp = format_timestamp(index * SEGMENT_SECONDS)
-            print(f"Transcribing segment {timestamp}", file=sys.stderr)
+            print(
+                f"[{file_index}/{file_count}] {audio_path.name}: "
+                f"segment {index + 1}/{len(segments)} ({timestamp})",
+                file=sys.stderr,
+                flush=True,
+            )
             results = model.transcribe(audio=str(segment), language=language)
             if not results:
                 raise RuntimeError(f"Qwen3-ASR returned no result for {segment.name}")
             transcript_lines.extend((f"[{timestamp}]", results[0].text.strip(), ""))
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text("\n".join(transcript_lines).rstrip() + "\n", encoding="utf-8")
-    print(f"Saved timestamped transcript to {args.output}", file=sys.stderr)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        "\n".join(transcript_lines).rstrip() + "\n", encoding="utf-8"
+    )
+    print(
+        f"[{file_index}/{file_count}] Complete: saved transcript to {output_path}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def main() -> int:
+    args = parse_args()
+    import torch
+    from qwen_asr import Qwen3ASRModel
+
+    if not torch.backends.mps.is_available():
+        raise RuntimeError(
+            "Apple MPS is unavailable; this transcriber requires an "
+            "MPS-enabled PyTorch environment."
+        )
+
+    print(f"Loading model on MPS with float16: {args.model}", file=sys.stderr)
+    model = Qwen3ASRModel.from_pretrained(
+        args.model,
+        dtype=torch.float16,
+        device_map="mps",
+        max_new_tokens=MAX_NEW_TOKENS,
+        max_inference_batch_size=1,
+    )
+    language = None if args.language.lower() == "auto" else args.language
+    file_count = len(args.audio_files)
+    for file_index, audio_path in enumerate(args.audio_files, start=1):
+        if args.audio.is_dir():
+            output_dir = args.output or args.audio
+            output_path = output_dir / f"{audio_path.stem}.txt"
+        else:
+            output_path = args.output or audio_path.with_suffix(".txt")
+        transcribe_audio(
+            audio_path,
+            output_path,
+            model,
+            language,
+            file_index,
+            file_count,
+        )
     return 0
 
 

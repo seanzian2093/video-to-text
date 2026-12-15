@@ -7,12 +7,14 @@ use clap::ValueEnum;
 use tempfile::Builder;
 
 const DEFAULT_ARTICLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/articles");
+const DEFAULT_OLLAMA_MODEL: &str = "gemma4:31b";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-4-hydrogen";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Provider {
-    #[default]
     Ollama,
     Openai,
+    #[default]
     Gemini,
 }
 
@@ -31,7 +33,6 @@ pub struct InputOptions {
     pub domains: Vec<String>,
     pub source_field: Option<String>,
     pub model: Option<String>,
-    pub default_ollama_model: String,
     pub output: Option<PathBuf>,
 }
 
@@ -60,11 +61,7 @@ pub fn load_inputs(
     {
         bail!("Source Field must not be empty when provided");
     }
-    let model = resolve_model(
-        options.provider,
-        options.model,
-        &options.default_ollama_model,
-    )?;
+    let model = resolve_model(options.provider, options.model)?;
 
     let transcript = read_nonempty_text(transcript_path, "transcript")?;
     let prompt = read_nonempty_text(prompt_path, "synthesis prompt")?;
@@ -88,15 +85,12 @@ pub fn load_inputs(
     })
 }
 
-pub fn resolve_model(
-    provider: Provider,
-    requested_model: Option<String>,
-    default_ollama_model: &str,
-) -> Result<String> {
+pub fn resolve_model(provider: Provider, requested_model: Option<String>) -> Result<String> {
     match requested_model {
         Some(model) if !model.trim().is_empty() => Ok(model.trim().to_owned()),
         Some(_) => bail!("synthesis model must not be empty"),
-        None if provider == Provider::Ollama => Ok(default_ollama_model.to_owned()),
+        None if provider == Provider::Ollama => Ok(DEFAULT_OLLAMA_MODEL.to_owned()),
+        None if provider == Provider::Gemini => Ok(DEFAULT_GEMINI_MODEL.to_owned()),
         None => bail!("--model is required when using the {provider} provider"),
     }
 }
@@ -279,7 +273,6 @@ mod tests {
                 domains: vec![" Actuarial Science ".to_owned()],
                 source_field: None,
                 model: Some(" model ".to_owned()),
-                default_ollama_model: "ollama-default".to_owned(),
                 output: None,
             },
         )
@@ -332,7 +325,6 @@ mod tests {
                     domains: vec![" ".to_owned()],
                     source_field: None,
                     model: Some("model".to_owned()),
-                    default_ollama_model: "ollama-default".to_owned(),
                     output: None,
                 }
             )
@@ -348,7 +340,6 @@ mod tests {
                 domains: vec!["Physics".to_owned()],
                 source_field: None,
                 model: Some("model".to_owned()),
-                default_ollama_model: "ollama-default".to_owned(),
                 output: None,
             },
         )
@@ -359,26 +350,21 @@ mod tests {
 
     #[test]
     fn resolves_provider_specific_model_defaults_and_requirements() {
+        assert_eq!(resolve_model(Provider::Ollama, None).unwrap(), "gemma4:31b");
         assert_eq!(
-            resolve_model(Provider::Ollama, None, "gemma4:31b").unwrap(),
-            "gemma4:31b"
-        );
-        assert_eq!(
-            resolve_model(Provider::Openai, Some("model-x".to_owned()), "gemma4:31b").unwrap(),
+            resolve_model(Provider::Openai, Some("model-x".to_owned())).unwrap(),
             "model-x"
         );
         assert_eq!(
-            resolve_model(
-                Provider::Gemini,
-                Some("gemini-model".to_owned()),
-                "gemma4:31b"
-            )
-            .unwrap(),
+            resolve_model(Provider::Gemini, Some("gemini-model".to_owned())).unwrap(),
             "gemini-model"
         );
-        assert!(resolve_model(Provider::Openai, None, "gemma4:31b").is_err());
-        assert!(resolve_model(Provider::Gemini, None, "gemma4:31b").is_err());
-        assert!(resolve_model(Provider::Ollama, Some(" ".to_owned()), "gemma4:31b").is_err());
+        assert_eq!(
+            resolve_model(Provider::Gemini, None).unwrap(),
+            "gemini-4-hydrogen"
+        );
+        assert!(resolve_model(Provider::Openai, None).is_err());
+        assert!(resolve_model(Provider::Ollama, Some(" ".to_owned())).is_err());
     }
 
     #[test]
