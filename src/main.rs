@@ -4,7 +4,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
@@ -18,6 +18,9 @@ const DEFAULT_SYNTHESIS_DOMAINS: [&str; 2] = ["Actuarial Science", "Data Science
 const DEFAULT_SOURCE_FIELD: &str = "Psychology";
 const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+const DEFAULT_LMSTUDIO_URL: &str = "http://127.0.0.1:1234";
+const DEFAULT_LMSTUDIO_MAX_OUTPUT_TOKENS: u32 = 131_072;
+const DEFAULT_LMSTUDIO_CONTEXT_LENGTH: u32 = 131_072;
 const WAVES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/waves");
 
 mod synthesis;
@@ -32,7 +35,7 @@ use transcriber::{Transcriber, qwen::QwenTranscriber};
 
 #[derive(Debug, Parser)]
 #[command(
-    about = "Transcribe media locally or synthesize transcripts with Ollama, OpenAI, or Gemini"
+    about = "Transcribe media locally or synthesize transcripts with Ollama, LM Studio, OpenAI, or Gemini"
 )]
 struct Args {
     #[command(subcommand)]
@@ -40,6 +43,16 @@ struct Args {
 
     #[command(flatten)]
     transcription: TranscriptionArgs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum LmStudioReasoning {
+    Off,
+    Low,
+    Medium,
+    High,
+    On,
 }
 
 #[derive(Debug, clap::Args)]
@@ -77,7 +90,7 @@ struct TranscriptionArgs {
 enum Commands {
     /// Download or load media, transcribe it, then synthesize an article
     Pipeline(PipelineArgs),
-    /// Synthesize a transcript with Ollama, OpenAI, or Gemini
+    /// Synthesize a transcript with Ollama, LM Studio, OpenAI, or Gemini
     Synthesize(SynthesizeArgs),
 }
 
@@ -130,7 +143,7 @@ struct PipelineArgs {
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to the provider's default; required for OpenAI)
+    /// Synthesis model (defaults to the provider's default; required for OpenAI and LM Studio)
     #[arg(long)]
     synthesis_model: Option<String>,
 
@@ -145,6 +158,22 @@ struct PipelineArgs {
     /// Ollama server base URL (used only with --provider ollama)
     #[arg(long, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
+
+    /// LM Studio REST API server base URL (used only with --provider lmstudio)
+    #[arg(long, default_value = DEFAULT_LMSTUDIO_URL)]
+    lmstudio_url: String,
+
+    /// LM Studio reasoning setting (defaults to the model's automatic setting)
+    #[arg(long, value_enum)]
+    lmstudio_reasoning: Option<LmStudioReasoning>,
+
+    /// Maximum tokens LM Studio may generate for the article
+    #[arg(long, default_value_t = DEFAULT_LMSTUDIO_MAX_OUTPUT_TOKENS, value_parser = clap::value_parser!(u32).range(1..))]
+    lmstudio_max_output_tokens: u32,
+
+    /// LM Studio context length in tokens
+    #[arg(long, default_value_t = DEFAULT_LMSTUDIO_CONTEXT_LENGTH, value_parser = clap::value_parser!(u32).range(1..))]
+    lmstudio_context_length: u32,
 }
 
 #[derive(Debug, clap::Args)]
@@ -172,7 +201,7 @@ struct SynthesizeArgs {
     #[arg(long, default_value = DEFAULT_SOURCE_FIELD)]
     source_field: Option<String>,
 
-    /// Synthesis model (defaults to the provider's default; required for OpenAI)
+    /// Synthesis model (defaults to the provider's default; required for OpenAI and LM Studio)
     #[arg(long)]
     model: Option<String>,
 
@@ -187,17 +216,33 @@ struct SynthesizeArgs {
     /// Ollama server base URL (used only with --provider ollama)
     #[arg(long, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
+
+    /// LM Studio REST API server base URL (used only with --provider lmstudio)
+    #[arg(long, default_value = DEFAULT_LMSTUDIO_URL)]
+    lmstudio_url: String,
+
+    /// LM Studio reasoning setting (defaults to the model's automatic setting)
+    #[arg(long, value_enum)]
+    lmstudio_reasoning: Option<LmStudioReasoning>,
+
+    /// Maximum tokens LM Studio may generate for the article
+    #[arg(long, default_value_t = DEFAULT_LMSTUDIO_MAX_OUTPUT_TOKENS, value_parser = clap::value_parser!(u32).range(1..))]
+    lmstudio_max_output_tokens: u32,
+
+    /// LM Studio context length in tokens
+    #[arg(long, default_value_t = DEFAULT_LMSTUDIO_CONTEXT_LENGTH, value_parser = clap::value_parser!(u32).range(1..))]
+    lmstudio_context_length: u32,
 }
 
 #[derive(Debug, Serialize)]
 struct OllamaChatRequest {
     model: String,
-    messages: [OllamaChatMessage; 2],
+    messages: [ChatMessage; 2],
     stream: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct OllamaChatMessage {
+struct ChatMessage {
     role: &'static str,
     content: String,
 }
@@ -210,6 +255,38 @@ struct OllamaChatResponse {
 #[derive(Debug, Deserialize)]
 struct OllamaChatResponseMessage {
     content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LmStudioChatRequest {
+    model: String,
+    input: String,
+    system_prompt: String,
+    stream: bool,
+    store: bool,
+    max_output_tokens: u32,
+    context_length: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<LmStudioReasoning>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LmStudioChatResponse {
+    output: Vec<LmStudioOutput>,
+    stats: Option<LmStudioChatStats>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LmStudioOutput {
+    #[serde(rename = "type")]
+    output_type: String,
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LmStudioChatStats {
+    total_output_tokens: Option<u64>,
+    reasoning_output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -511,11 +588,11 @@ fn build_ollama_chat_request(inputs: &SynthesisInputs) -> Result<OllamaChatReque
     Ok(OllamaChatRequest {
         model: inputs.model.clone(),
         messages: [
-            OllamaChatMessage {
+            ChatMessage {
                 role: "system",
                 content: prompt.system_instructions.clone(),
             },
-            OllamaChatMessage {
+            ChatMessage {
                 role: "user",
                 content: prompt.user_content.clone(),
             },
@@ -566,6 +643,140 @@ fn parse_ollama_chat_response(response_body: &str) -> Result<String> {
     let response: OllamaChatResponse = serde_json::from_str(response_body)
         .context("Ollama returned invalid chat response JSON")?;
     validate_generated_content(response.message.content)
+}
+
+fn build_lmstudio_chat_request(
+    inputs: &SynthesisInputs,
+    reasoning: Option<LmStudioReasoning>,
+    max_output_tokens: u32,
+    context_length: u32,
+) -> Result<LmStudioChatRequest> {
+    let prompt = build_prompt(inputs)?;
+    Ok(LmStudioChatRequest {
+        model: inputs.model.clone(),
+        input: prompt.user_content,
+        system_prompt: prompt.system_instructions,
+        stream: false,
+        store: false,
+        max_output_tokens,
+        context_length,
+        reasoning,
+    })
+}
+
+fn lmstudio_chat_endpoint(base_url: &str) -> Result<Url> {
+    let mut endpoint =
+        Url::parse(base_url).with_context(|| format!("invalid LM Studio URL: {base_url}"))?;
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        bail!("LM Studio URL must use http or https");
+    }
+    if endpoint.host_str().is_none() {
+        bail!("LM Studio URL must include a host");
+    }
+
+    let base_path = endpoint.path().trim_end_matches('/');
+    endpoint.set_path(&format!("{base_path}/api/v1/chat"));
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    Ok(endpoint)
+}
+
+fn send_lmstudio_synthesis_request(
+    inputs: &SynthesisInputs,
+    base_url: &str,
+    api_token: Option<&str>,
+    reasoning: Option<LmStudioReasoning>,
+    max_output_tokens: u32,
+    context_length: u32,
+) -> Result<String> {
+    let endpoint = lmstudio_chat_endpoint(base_url)?;
+    let request =
+        build_lmstudio_chat_request(inputs, reasoning, max_output_tokens, context_length)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30 * 60))
+        .build()
+        .context("failed to create LM Studio HTTP client")?;
+    let mut http_request = client.post(endpoint).json(&request);
+    if let Some(api_token) = api_token {
+        http_request = http_request.bearer_auth(api_token);
+    }
+    let response = http_request
+        .send()
+        .context("failed to send request to LM Studio")?
+        .error_for_status()
+        .context("LM Studio returned an unsuccessful HTTP status")?;
+
+    let response_body = response
+        .text()
+        .context("failed to read LM Studio response body")?;
+    parse_lmstudio_chat_response(&response_body, max_output_tokens)
+}
+
+fn parse_lmstudio_chat_response(response_body: &str, max_output_tokens: u32) -> Result<String> {
+    let response: LmStudioChatResponse = serde_json::from_str(response_body)
+        .context("LM Studio returned invalid REST chat response JSON")?;
+    let output_types = response
+        .output
+        .iter()
+        .map(|item| item.output_type.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let content = response
+        .output
+        .into_iter()
+        .filter(|item| item.output_type == "message")
+        .filter_map(|item| item.content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if response
+        .stats
+        .as_ref()
+        .and_then(|stats| stats.total_output_tokens)
+        .is_some_and(|tokens| tokens >= u64::from(max_output_tokens))
+    {
+        bail!(
+            "LM Studio reached the max_output_tokens limit ({max_output_tokens}); the response may be truncated. Increase --lmstudio-max-output-tokens or reduce the prompt"
+        );
+    }
+    if content.trim().is_empty() {
+        let total_tokens = response
+            .stats
+            .as_ref()
+            .and_then(|stats| stats.total_output_tokens)
+            .map_or_else(|| "unknown".to_owned(), |tokens| tokens.to_string());
+        let reasoning_tokens = response
+            .stats
+            .and_then(|stats| stats.reasoning_output_tokens)
+            .map_or_else(|| "unknown".to_owned(), |tokens| tokens.to_string());
+        bail!(
+            "LM Studio returned no message text (output item types: {}; total output tokens: {total_tokens}; reasoning output tokens: {reasoning_tokens}). If this is a reasoning-only response, try --lmstudio-reasoning off",
+            if output_types.is_empty() {
+                "none"
+            } else {
+                &output_types
+            }
+        );
+    }
+    validate_generated_content(content)
+}
+
+fn run_lmstudio_synthesis(
+    inputs: &SynthesisInputs,
+    base_url: &str,
+    api_token: Option<&str>,
+    reasoning: Option<LmStudioReasoning>,
+    max_output_tokens: u32,
+    context_length: u32,
+) -> Result<PathBuf> {
+    let content = send_lmstudio_synthesis_request(
+        inputs,
+        base_url,
+        api_token,
+        reasoning,
+        max_output_tokens,
+        context_length,
+    )?;
+    save_article(&inputs.output, content)
 }
 
 fn run_synthesis(inputs: &SynthesisInputs, ollama_url: &str) -> Result<PathBuf> {
@@ -778,6 +989,10 @@ fn run_transcription(mut args: TranscriptionArgs) -> Result<PathBuf> {
 fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     let provider = args.provider;
     let ollama_url = args.ollama_url;
+    let lmstudio_url = args.lmstudio_url;
+    let lmstudio_reasoning = args.lmstudio_reasoning;
+    let lmstudio_max_output_tokens = args.lmstudio_max_output_tokens;
+    let lmstudio_context_length = args.lmstudio_context_length;
     let model = resolve_model(provider, args.model)?;
     let api_key = synthesis_api_key(provider)?;
     let inputs = load_inputs(
@@ -795,6 +1010,7 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
         "Preparing {} synthesis (\n\tdomains: {};\n \tsource field: {};\n \tmodel: {};\n \toutput: {}\n).",
         match provider {
             SynthesisProvider::Ollama => "Ollama",
+            SynthesisProvider::Lmstudio => "LM Studio",
             SynthesisProvider::Openai => "OpenAI",
             SynthesisProvider::Gemini => "Gemini",
         },
@@ -805,6 +1021,14 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
     );
     let output_path = match provider {
         SynthesisProvider::Ollama => run_synthesis(&inputs, &ollama_url)?,
+        SynthesisProvider::Lmstudio => run_lmstudio_synthesis(
+            &inputs,
+            &lmstudio_url,
+            api_key.as_deref(),
+            lmstudio_reasoning,
+            lmstudio_max_output_tokens,
+            lmstudio_context_length,
+        )?,
         SynthesisProvider::Openai => run_openai_synthesis(
             &inputs,
             api_key
@@ -827,6 +1051,7 @@ fn run_synthesis_command(args: SynthesizeArgs) -> Result<PathBuf> {
 fn synthesis_api_key(provider: SynthesisProvider) -> Result<Option<String>> {
     let api_key = match provider {
         SynthesisProvider::Ollama => None,
+        SynthesisProvider::Lmstudio => std::env::var("LM_API_TOKEN").ok(),
         SynthesisProvider::Openai => std::env::var("OPENAI_API_KEY").ok(),
         SynthesisProvider::Gemini => std::env::var("GEMINI_API_KEY").ok(),
     };
@@ -857,6 +1082,10 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         prompt: args.prompt,
         output: args.output,
         ollama_url: args.ollama_url,
+        lmstudio_url: args.lmstudio_url,
+        lmstudio_reasoning: args.lmstudio_reasoning,
+        lmstudio_max_output_tokens: args.lmstudio_max_output_tokens,
+        lmstudio_context_length: args.lmstudio_context_length,
     };
     run_synthesis_command(synthesis_args)?;
     Ok(())
@@ -886,12 +1115,13 @@ mod tests {
     use std::fs;
 
     use super::{
-        Path, build_gemini_generate_content_request, build_ollama_chat_request,
-        build_openai_responses_request, gemini_generate_content_endpoint, normalize_youtube_url,
+        LmStudioReasoning, Path, build_gemini_generate_content_request,
+        build_lmstudio_chat_request, build_ollama_chat_request, build_openai_responses_request,
+        gemini_generate_content_endpoint, lmstudio_chat_endpoint, normalize_youtube_url,
         ollama_chat_endpoint, parse_download_result, parse_gemini_generate_content_response,
-        parse_ollama_chat_response, parse_openai_responses_response, run_gemini_synthesis,
-        run_openai_synthesis, run_synthesis, send_synthesis_request, write_atomic,
-        youtube_download_command,
+        parse_lmstudio_chat_response, parse_ollama_chat_response, parse_openai_responses_response,
+        run_gemini_synthesis, run_lmstudio_synthesis, run_openai_synthesis, run_synthesis,
+        send_synthesis_request, write_atomic, youtube_download_command,
     };
     use crate::synthesis::{Inputs as SynthesisInputs, Provider as SynthesisProvider};
 
@@ -1131,6 +1361,160 @@ mod tests {
         );
         assert_eq!(request_body["stream"], false);
         assert_eq!(response, "ok");
+    }
+
+    #[test]
+    fn builds_lmstudio_chat_request_with_system_and_user_messages() {
+        let inputs = synthesis_inputs();
+        let request =
+            build_lmstudio_chat_request(&inputs, Some(LmStudioReasoning::Off), 131_072, 131_072)
+                .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(serialized["model"], "qwen3:8b");
+        assert_eq!(serialized["stream"], false);
+        assert_eq!(
+            serialized["system_prompt"],
+            "Follow these synthesis instructions."
+        );
+        assert_eq!(serialized["store"], false);
+        assert_eq!(serialized["max_output_tokens"], 131_072);
+        assert_eq!(serialized["context_length"], 131_072);
+        assert_eq!(serialized["reasoning"], "off");
+        assert!(
+            serialized["input"]
+                .as_str()
+                .unwrap()
+                .contains("Target Domains: Thermodynamics")
+        );
+    }
+
+    #[test]
+    fn appends_lmstudio_native_chat_path_and_rejects_invalid_urls() {
+        assert_eq!(
+            lmstudio_chat_endpoint("http://127.0.0.1:1234/")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:1234/api/v1/chat"
+        );
+        assert!(lmstudio_chat_endpoint("file:///tmp/lmstudio").is_err());
+    }
+
+    #[test]
+    fn parses_lmstudio_message_output_and_ignores_reasoning_items() {
+        assert_eq!(
+            parse_lmstudio_chat_response(
+                r##"{"output":[{"type":"reasoning","content":"private reasoning"},{"type":"message","content":"# Article\nGenerated."}]}"##,
+                8192
+            )
+            .unwrap(),
+            "# Article\nGenerated."
+        );
+        assert!(parse_lmstudio_chat_response("not json", 8192).is_err());
+        assert!(parse_lmstudio_chat_response(r#"{"output":[]}"#, 8192).is_err());
+        assert!(
+            parse_lmstudio_chat_response(
+                r#"{"output":[{"type":"reasoning","content":"only reasoning"}]}"#,
+                8192
+            )
+            .is_err()
+        );
+        let error = parse_lmstudio_chat_response(
+            r#"{"output":[{"type":"reasoning","content":"hidden"}],"stats":{"total_output_tokens":18,"reasoning_output_tokens":18}}"#,
+            8192,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("output item types: reasoning"));
+        assert!(error.contains("total output tokens: 18"));
+        assert!(error.contains("--lmstudio-reasoning off"));
+        let truncated = parse_lmstudio_chat_response(
+            r#"{"output":[{"type":"message","content":"partial"}],"stats":{"total_output_tokens":8192}}"#,
+            8192,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(truncated.contains("--lmstudio-max-output-tokens"));
+    }
+
+    #[test]
+    fn sends_lmstudio_native_chat_request_with_optional_auth_and_saves_article() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("articles/source.md");
+        let (endpoint, server) = mock_openai_server(
+            "200 OK",
+            r##"{"output":[{"type":"message","content":"# LM Studio\n\nGenerated article."}],"stats":{"total_output_tokens":18}}"##,
+        );
+        let base_url = endpoint.strip_suffix("/v1/responses").unwrap();
+        let mut inputs = synthesis_inputs();
+        inputs.output = output.clone();
+
+        let saved_path = run_lmstudio_synthesis(
+            &inputs,
+            base_url,
+            Some("local-test-token"),
+            Some(LmStudioReasoning::Off),
+            8192,
+            8192,
+        )
+        .unwrap();
+        let (request_line, headers, request_body) = server.join().unwrap();
+
+        assert!(request_line.starts_with("POST /api/v1/chat HTTP/"));
+        assert!(
+            headers
+                .lines()
+                .any(|header| header.eq_ignore_ascii_case("authorization: Bearer local-test-token"))
+        );
+        assert_eq!(request_body["model"], "qwen3:8b");
+        assert_eq!(
+            request_body["system_prompt"],
+            "Follow these synthesis instructions."
+        );
+        assert!(
+            request_body["input"]
+                .as_str()
+                .unwrap()
+                .contains("Target Domains: Thermodynamics")
+        );
+        assert_eq!(request_body["stream"], false);
+        assert_eq!(request_body["store"], false);
+        assert_eq!(request_body["max_output_tokens"], 8192);
+        assert_eq!(request_body["context_length"], 8192);
+        assert_eq!(saved_path, output);
+        assert_eq!(
+            fs::read_to_string(saved_path).unwrap(),
+            "# LM Studio\n\nGenerated article.\n"
+        );
+    }
+
+    #[test]
+    fn does_not_save_lmstudio_output_for_http_or_response_errors() {
+        let failures = [
+            ("200 OK", "not json", "malformed response"),
+            ("200 OK", r#"{"output":[]}"#, "empty response"),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"message":"unavailable"}}"#,
+                "http error",
+            ),
+        ];
+
+        for (status, response, case) in failures {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("articles/source.md");
+            let (endpoint, server) = mock_openai_server(status, response);
+            let base_url = endpoint.strip_suffix("/v1/responses").unwrap();
+            let mut inputs = synthesis_inputs();
+            inputs.output = output.clone();
+
+            assert!(
+                run_lmstudio_synthesis(&inputs, base_url, None, None, 8192, 8192).is_err(),
+                "{case}"
+            );
+            let _ = server.join().unwrap();
+            assert!(!output.exists(), "{case}");
+        }
     }
 
     #[test]
@@ -1483,6 +1867,38 @@ mod tests {
         assert_eq!(gemini.provider, SynthesisProvider::Gemini);
         assert_eq!(gemini.model.as_deref(), Some("gemini-model"));
 
+        let lmstudio = super::Args::try_parse_from([
+            "video-to-text",
+            "synthesize",
+            "--transcript",
+            "texts/example.txt",
+            "--provider",
+            "lmstudio",
+            "--model",
+            "local-model",
+            "--lmstudio-url",
+            "http://127.0.0.1:1234",
+            "--lmstudio-reasoning",
+            "off",
+            "--lmstudio-max-output-tokens",
+            "12288",
+            "--lmstudio-context-length",
+            "65536",
+        ])
+        .unwrap();
+        let Some(super::Commands::Synthesize(lmstudio)) = lmstudio.command else {
+            panic!("expected synthesize subcommand");
+        };
+        assert_eq!(lmstudio.provider, SynthesisProvider::Lmstudio);
+        assert_eq!(lmstudio.model.as_deref(), Some("local-model"));
+        assert_eq!(lmstudio.lmstudio_url, "http://127.0.0.1:1234");
+        assert_eq!(
+            lmstudio.lmstudio_reasoning,
+            Some(super::LmStudioReasoning::Off)
+        );
+        assert_eq!(lmstudio.lmstudio_max_output_tokens, 12288);
+        assert_eq!(lmstudio.lmstudio_context_length, 65536);
+
         let defaults = super::Args::try_parse_from([
             "video-to-text",
             "synthesize",
@@ -1495,6 +1911,9 @@ mod tests {
         };
         assert_eq!(defaults.provider, SynthesisProvider::Gemini);
         assert_eq!(defaults.model, None);
+        assert_eq!(defaults.lmstudio_reasoning, None);
+        assert_eq!(defaults.lmstudio_max_output_tokens, 131_072);
+        assert_eq!(defaults.lmstudio_context_length, 131_072);
         assert_eq!(
             defaults.domains,
             vec!["Actuarial Science".to_owned(), "Data Science".to_owned()]
@@ -1572,6 +1991,38 @@ mod tests {
         );
         assert_eq!(defaults.provider, SynthesisProvider::Gemini);
         assert_eq!(defaults.synthesis_model, None);
+
+        let lmstudio = super::Args::try_parse_from([
+            "video-to-text",
+            "pipeline",
+            "--input",
+            "video.mp4",
+            "--provider",
+            "lmstudio",
+            "--synthesis-model",
+            "local-model",
+            "--lmstudio-url",
+            "http://127.0.0.1:1234",
+            "--lmstudio-reasoning",
+            "off",
+            "--lmstudio-max-output-tokens",
+            "12288",
+            "--lmstudio-context-length",
+            "65536",
+        ])
+        .unwrap();
+        let Some(super::Commands::Pipeline(lmstudio)) = lmstudio.command else {
+            panic!("expected pipeline subcommand");
+        };
+        assert_eq!(lmstudio.provider, SynthesisProvider::Lmstudio);
+        assert_eq!(lmstudio.synthesis_model.as_deref(), Some("local-model"));
+        assert_eq!(lmstudio.lmstudio_url, "http://127.0.0.1:1234");
+        assert_eq!(
+            lmstudio.lmstudio_reasoning,
+            Some(super::LmStudioReasoning::Off)
+        );
+        assert_eq!(lmstudio.lmstudio_max_output_tokens, 12288);
+        assert_eq!(lmstudio.lmstudio_context_length, 65536);
 
         let gemini = super::Args::try_parse_from([
             "video-to-text",

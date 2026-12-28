@@ -2,21 +2,26 @@
 
 A local-first Rust application for extracting audio from media and transcribing
 Mandarin speech with Qwen3-ASR, and synthesizing bilingual articles from
-transcripts with a locally served Ollama model, the OpenAI API, or Google
-Gemini.
+transcripts with locally served Ollama or LM Studio models, the OpenAI API, or
+Google Gemini.
 Qwen3-ASR runs through the Python `qwen-asr` package; the Rust CLI orchestrates
-that Python component. Transcription remains local; OpenAI and Gemini are
-optional synthesis providers.
+that Python component. Transcription remains local; Ollama and LM Studio are
+local synthesis providers, while OpenAI and Gemini are optional cloud
+providers.
 
 ## Prerequisites
 
 - Rust and Cargo
 - Python 3.13 selected by pyenv (see `.python-version`)
 - FFmpeg, including `ffprobe`
+- yt-dlp, a Python package/command line tool to download yt audio/video
+  - if 403 error happens, update yt-dlp
 - An Apple Silicon Mac with PyTorch MPS support (required for transcription)
 - Qwen3-ASR model weights in `models/Qwen3-ASR-1.7B/`
 - Ollama (only if using local-LLM synthesis; see
   [Synthesize a transcript](#synthesize-a-transcript))
+- LM Studio (only if using LM Studio synthesis; see
+  [Use LM Studio for synthesis](#use-lm-studio-for-synthesis))
 - An OpenAI API key (only if using OpenAI synthesis; see [Use OpenAI for
   synthesis](#use-openai-for-synthesis))
 - A Gemini API key (only if using Gemini synthesis; see [Use Gemini for
@@ -65,7 +70,9 @@ The `--audio` value is the WAV filename without its extension; the script reads
 `waves/ZJ5ENlkrFys.wav` and saves the JSON result to
 `texts/ZJ5ENlkrFys.json`. It also writes the JSON to stdout for the Rust
 application. Progress, model-loading messages, and the saved-file path go to
-stderr. Use `--language auto` to let Qwen detect the language. Run
+stderr.
+
+Use `--language auto` to let Qwen detect the language. Run
 `python scripts/transcriber.py --help` to see all options.
 The transcriber runs Qwen3-ASR on Apple MPS using `float16`, batch size 1, and
 up to 4096 generated tokens per audio chunk. Schema-version-2 JSON includes a
@@ -211,7 +218,8 @@ saves the article to
 used as the audio ID. Model-name path separators are replaced with hyphens in
 the filename. Override these values with
 `--prompt`, `--output`, `--domains`, `--source-field`, `--model`, or
-`--ollama-url` (when using Ollama). Pass multiple domains as space-separated
+`--ollama-url` (when using Ollama) or `--lmstudio-url` (when using LM Studio).
+Pass multiple domains as space-separated
 values or a comma-separated list, for example
 `--domains "Actuarial Science" "Data Science"`. The same `--domains` option is
 available to the `pipeline` command. Synthesis does not require the Python ASR
@@ -223,6 +231,57 @@ endpoint (the default is the local machine). Select it with
 request is sent to that endpoint instead. The `prompts/` and `articles/`
 directories are ignored by Git, keeping prompt files and generated articles
 local unless you explicitly change that configuration.
+
+### Use LM Studio for synthesis
+
+LM Studio's native REST API is supported (LM Studio 0.4.0 or newer). Start the
+local server from LM Studio's Developer tab and load a chat-capable model. The
+default server URL is `http://127.0.0.1:1234`; the model name must match an ID
+exposed by that server. The app calls `/api/v1/chat` with streaming and response
+storage disabled, and does not enable MCP or plugin integrations.
+The model's automatic reasoning mode is used unless overridden; if it returns
+reasoning without a final message, try `--lmstudio-reasoning off`. To avoid
+truncating long articles, the app requests a 131,072-token (128k) output limit
+and a 131,072-token context length by default. Override these with
+`--lmstudio-max-output-tokens` and `--lmstudio-context-length`. The loaded model
+must support the requested context length, and large contexts may require
+substantial memory; lower both values if the model or available hardware cannot
+accommodate them.
+
+LM Studio does not require authentication by default. If you enable API
+authentication in its server settings, set `LM_API_TOKEN` in the environment
+before running the CLI. Keep the token in a trusted secret manager or inject it
+through your launcher; do not put it in source control or a command-line
+argument. The native API sends the transcript and prompt to the configured
+server. See the [LM Studio chat API
+docs](https://lmstudio.ai/docs/developer/rest/chat) and
+[authentication docs](https://lmstudio.ai/docs/developer/core/authentication).
+
+Synthesize a transcript by selecting `lmstudio` and supplying the loaded model
+ID:
+
+```bash
+cargo run -- synthesize \
+  --provider lmstudio \
+  --lmstudio-reasoning off \
+  --lmstudio-max-output-tokens 131072 \
+  --lmstudio-context-length 131072 \
+  --model "qwen4-35b-a3b" \
+  --transcript texts/dEWi5196FNk.txt
+```
+
+Use the same provider in a transcription-and-synthesis pipeline:
+
+```bash
+cargo run -- pipeline \
+  --input "audios/ZJ5ENlkrFys.webm" \
+  --provider lmstudio \
+  --synthesis-model "<model-id>"
+```
+
+Override the server base URL with `--lmstudio-url` if it is listening on a
+different host or port. Use the base, such as `http://127.0.0.1:1234`, not the
+`/api/v1/chat` endpoint path.
 
 ### Use OpenAI for synthesis
 
@@ -290,8 +349,9 @@ cargo run -- pipeline \
   --synthesis-model "your-openai-model"
 ```
 
-`--ollama-url` is only used with the Ollama provider. Ollama remains the
-default, and OpenAI requires an explicit model. Run
+`--ollama-url` and `--lmstudio-url` apply only to their respective local
+providers. Gemini remains the default; OpenAI and LM Studio require an explicit
+model. Run
 `cargo run -- synthesize --help` or `cargo run -- pipeline --help` for the
 complete provider-specific options.
 
@@ -356,4 +416,5 @@ Override the default model with `--model` for `synthesize` or
   adapter; `scripts/transcriber.py` runs Qwen3-ASR and emits JSON.
 - The Rust CLI accepts local media and supported YouTube URLs and writes JSON
   and plain-text transcripts; its `pipeline` command can continue from the
-  transcript to a bilingual Markdown article using Ollama, OpenAI, or Gemini.
+  transcript to a bilingual Markdown article using Ollama, LM Studio, OpenAI,
+  or Gemini.

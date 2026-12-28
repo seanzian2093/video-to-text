@@ -13,6 +13,7 @@ const DEFAULT_GEMINI_MODEL: &str = "gemini-4-hydrogen";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Provider {
     Ollama,
+    Lmstudio,
     Openai,
     #[default]
     Gemini,
@@ -98,6 +99,12 @@ pub fn resolve_model(provider: Provider, requested_model: Option<String>) -> Res
 pub fn validate_provider_credentials(provider: Provider, api_key: Option<&str>) -> Result<()> {
     let variable_name = match provider {
         Provider::Ollama => return Ok(()),
+        Provider::Lmstudio => {
+            if api_key.is_some_and(|api_key| api_key.trim().is_empty()) {
+                bail!("LM_API_TOKEN must not be empty when provided");
+            }
+            return Ok(());
+        }
         Provider::Openai => "OPENAI_API_KEY",
         Provider::Gemini => "GEMINI_API_KEY",
     };
@@ -111,6 +118,7 @@ impl std::fmt::Display for Provider {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Provider::Ollama => "Ollama",
+            Provider::Lmstudio => "LM Studio",
             Provider::Openai => "OpenAI",
             Provider::Gemini => "Gemini",
         })
@@ -370,6 +378,9 @@ mod tests {
     #[test]
     fn requires_keys_for_cloud_providers_only() {
         assert!(validate_provider_credentials(Provider::Ollama, None).is_ok());
+        assert!(validate_provider_credentials(Provider::Lmstudio, None).is_ok());
+        assert!(validate_provider_credentials(Provider::Lmstudio, Some(" ")).is_err());
+        assert!(validate_provider_credentials(Provider::Lmstudio, Some("token")).is_ok());
         assert!(validate_provider_credentials(Provider::Openai, None).is_err());
         assert!(validate_provider_credentials(Provider::Openai, Some(" ")).is_err());
         assert!(validate_provider_credentials(Provider::Openai, Some("secret")).is_ok());
